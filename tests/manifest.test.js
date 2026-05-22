@@ -11,4 +11,8 @@ describe("openclaw plugin manifest", () => {
     assert.equal(manifest.channelConfigs?.wecom?.schema?.type, "object");
     assert.equal(manifest.channelConfigs.wecom.schema.additionalProperties, true);
   });
+
+  it("declares agent tool contracts for registered tools", () => {
+    assert.deepEqual(new Set(manifest.contracts?.tools), new Set(["wecom_mcp", "stage_browser_media", "image_studio"]));
+  });
 });

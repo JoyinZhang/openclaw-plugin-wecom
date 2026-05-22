@@ -9,12 +9,18 @@ import {
 const wsClientInstances = new Map();
 const messageStates = new Map();
 
+const globalWsState = globalThis.__openclawWecomWsState || (globalThis.__openclawWecomWsState = {});
+
 /**
  * Pending final replies that failed to send due to WS disconnection.
  * Keyed by accountId → array of { text, senderId, chatId, isGroupChat, createdAt }.
+ * Kept on globalThis so config/plugin hot reloads do not drop replies that
+ * were queued by an older module instance while the new WS client is starting.
  * @type {Map<string, Array<{text: string, senderId: string, chatId: string, isGroupChat: boolean, createdAt: number}>>}
  */
-const pendingReplies = new Map();
+const pendingReplies = globalWsState.pendingReplies instanceof Map
+  ? globalWsState.pendingReplies
+  : (globalWsState.pendingReplies = new Map());
 
 let cleanupTimer = null;
 let cleanupUsers = 0;

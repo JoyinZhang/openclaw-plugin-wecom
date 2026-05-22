@@ -78,7 +78,7 @@ describe("finishThinkingStream", () => {
     assert.deepEqual(calls[0], {
       frame,
       streamId: "stream-2",
-      content: "<think>等待模型响应 31s</think>\n图片已生成，请查收。",
+      content: "<think>等待模型响应31s</think>\n图片已生成，请查收。",
       finish: true,
       msgItem: undefined,
     });

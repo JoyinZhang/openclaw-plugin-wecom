@@ -1,10 +1,13 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   upsertAgentIdOnlyEntry,
+  ensureAgentExportsSandboxBind,
+  reconcileAgentExportsSandboxBinds,
+  resolveAgentExportsDirLocal,
   seedAgentWorkspace,
   clearTemplateMtimeCache,
   resolveAgentWorkspaceDirLocal,
@@ -148,6 +151,153 @@ describe("upsertAgentIdOnlyEntry", () => {
     assert.deepEqual(entry.tools, { deny: ["dangerous"] });
   });
 });
+
+describe("agent exports sandbox bind", () => {
+  let originalStateDir;
+  let stateDir;
+
+  beforeEach(() => {
+    originalStateDir = process.env.OPENCLAW_STATE_DIR;
+    stateDir = mkdtempSync(join(tmpdir(), "exports-state-"));
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+  });
+
+  afterEach(() => {
+    if (originalStateDir === undefined) {
+      delete process.env.OPENCLAW_STATE_DIR;
+    } else {
+      process.env.OPENCLAW_STATE_DIR = originalStateDir;
+    }
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  it("defaults exports host paths to /data/openclaw/exports instead of root state", () => {
+    const cfg = { agents: { list: [{ id: "main" }, { id: "wecom-dm-safe", heartbeat: {} }] } };
+
+    const exportsDir = resolveAgentExportsDirLocal("wecom-dm-safe", cfg);
+
+    assert.equal(exportsDir, "/data/openclaw/exports/wecom-dm-safe");
+  });
+
+  it("adds a scoped /workspace/exports rw bind and creates the host exports dir", () => {
+    const exportsRoot = join(stateDir, "exports-root");
+    const cfg = {
+      channels: { wecom: { workspaceExportsRoot: exportsRoot } },
+      agents: { list: [{ id: "main" }, { id: "wecom-dm-user1", heartbeat: {} }] },
+    };
+
+    const changed = ensureAgentExportsSandboxBind(cfg, "wecom-dm-user1");
+
+    const exportsDir = join(exportsRoot, "wecom-dm-user1");
+    assert.equal(changed, true);
+    assert.equal(existsSync(exportsDir), true);
+    assert.deepEqual(cfg.agents.list[1].sandbox.docker.binds, [`${exportsDir}:/workspace/exports:rw`]);
+    const exportsStat = statSync(exportsDir);
+    assert.equal((exportsStat.mode & 0o777), 0o700);
+    if (typeof process.getuid === "function") {
+      assert.equal(exportsStat.uid, process.getuid());
+    }
+    if (typeof process.getgid === "function") {
+      assert.equal(exportsStat.gid, process.getgid());
+    }
+  });
+
+  it("uses channels.wecom.workspaceExportsRoot when building the exports bind", () => {
+    const exportsRoot = join(stateDir, "configured-exports");
+    const cfg = {
+      channels: { wecom: { workspaceExportsRoot: exportsRoot } },
+      agents: {
+        defaults: { workspace: join(stateDir, "configured-workspaces") },
+        list: [{ id: "main" }, { id: "wecom-dm-user2", heartbeat: {} }],
+      },
+    };
+
+    const changed = ensureAgentExportsSandboxBind(cfg, "wecom-dm-user2");
+
+    const exportsDir = join(exportsRoot, "wecom-dm-user2");
+    assert.equal(changed, true);
+    assert.equal(existsSync(exportsDir), true);
+    assert.deepEqual(cfg.agents.list[1].sandbox.docker.binds, [`${exportsDir}:/workspace/exports:rw`]);
+  });
+
+  it("preserves existing binds and does not duplicate the exports bind", () => {
+    const exportsRoot = join(stateDir, "exports-root");
+    const exportsDir = join(exportsRoot, "wecom-dm-user3");
+    const cfg = {
+      channels: { wecom: { workspaceExportsRoot: exportsRoot } },
+      agents: {
+        list: [
+          { id: "main" },
+          {
+            id: "wecom-dm-user3",
+            heartbeat: {},
+            sandbox: { docker: { binds: ["/data/shared:/data/shared:ro", `${exportsDir}:/workspace/exports:rw`] } },
+          },
+        ],
+      },
+    };
+
+    const changed = ensureAgentExportsSandboxBind(cfg, "wecom-dm-user3");
+
+    assert.equal(changed, false);
+    assert.deepEqual(cfg.agents.list[1].sandbox.docker.binds, [
+      "/data/shared:/data/shared:ro",
+      `${exportsDir}:/workspace/exports:rw`,
+    ]);
+  });
+
+  it("replaces a legacy state workspace exports bind with the controlled export root", () => {
+    const exportsRoot = join(stateDir, "exports-root");
+    const legacyDir = join(stateDir, "workspace-wecom-dm-legacy", "exports");
+    const cfg = {
+      channels: { wecom: { workspaceExportsRoot: exportsRoot } },
+      agents: {
+        list: [
+          { id: "main" },
+          {
+            id: "wecom-dm-legacy",
+            heartbeat: {},
+            sandbox: { docker: { binds: [`${legacyDir}:/workspace/exports:rw`] } },
+          },
+        ],
+      },
+    };
+
+    const changed = ensureAgentExportsSandboxBind(cfg, "wecom-dm-legacy");
+
+    const exportsDir = join(exportsRoot, "wecom-dm-legacy");
+    assert.equal(changed, true);
+    assert.equal(existsSync(exportsDir), true);
+    assert.deepEqual(cfg.agents.list[1].sandbox.docker.binds, [`${exportsDir}:/workspace/exports:rw`]);
+  });
+
+  it("reconciles every non-main agent and skips main", () => {
+    const exportsRoot = join(stateDir, "exports-root");
+    const cfg = {
+      channels: { wecom: { workspaceExportsRoot: exportsRoot } },
+      agents: {
+        list: [
+          { id: "main", heartbeat: {} },
+          { id: "wecom-dm-a", heartbeat: {} },
+          { id: "wecom-group-b", heartbeat: {} },
+        ],
+      },
+    };
+
+    const result = reconcileAgentExportsSandboxBinds(cfg);
+
+    assert.equal(result.changed, true);
+    assert.deepEqual(result.updatedAgentIds, ["wecom-dm-a", "wecom-group-b"]);
+    assert.equal(cfg.agents.list[0].sandbox, undefined);
+    for (const agentId of ["wecom-dm-a", "wecom-group-b"]) {
+      const entry = cfg.agents.list.find((agent) => agent.id === agentId);
+      const exportsDir = join(exportsRoot, agentId);
+      assert.equal(existsSync(exportsDir), true);
+      assert.deepEqual(entry.sandbox.docker.binds, [`${exportsDir}:/workspace/exports:rw`]);
+    }
+  });
+});
+
 
 describe("seedAgentWorkspace", () => {
   let originalStateDir;

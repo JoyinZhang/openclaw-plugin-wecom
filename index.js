@@ -14,6 +14,56 @@ import { buildReplyMediaGuidance } from "./wecom/ws-monitor.js";
 import { listAccountIds, resolveAccount } from "./wecom/accounts.js";
 import { createCallbackHandler } from "./wecom/callback-inbound.js";
 import { prepareWecomMessageToolParams } from "./wecom/outbound-sender-protocol.js";
+import { reconcileAgentExportsSandboxBinds } from "./wecom/workspace-template.js";
+
+function reconcileAgentExportsOnRegister(api) {
+  const result = reconcileAgentExportsSandboxBinds(api.config);
+  if (!result.changed) {
+    return;
+  }
+
+  logger.info("WeCom: reconciled agent exports sandbox binds", {
+    agentIds: result.updatedAgentIds,
+  });
+
+  const configRuntime = api.runtime?.config;
+  if (!configRuntime?.writeConfigFile) {
+    logger.warn("WeCom: agent exports sandbox binds updated in memory but config write runtime is unavailable", {
+      agentIds: result.updatedAgentIds,
+    });
+    return;
+  }
+
+  const hasChannels = api.config?.channels && typeof api.config.channels === "object";
+  if (!hasChannels) {
+    logger.warn("WeCom: skipping config write for agent exports binds because config is missing channels", {
+      agentIds: result.updatedAgentIds,
+      keys: Object.keys(api.config || {}),
+    });
+    return;
+  }
+
+  try {
+    const writeResult = configRuntime.writeConfigFile(api.config);
+    Promise.resolve(writeResult)
+      .then(() => {
+        logger.info("WeCom: persisted agent exports sandbox binds", {
+          agentIds: result.updatedAgentIds,
+        });
+      })
+      .catch((err) => {
+        logger.warn("WeCom: failed to persist agent exports sandbox binds", {
+          agentIds: result.updatedAgentIds,
+          error: err?.message || String(err),
+        });
+      });
+  } catch (err) {
+    logger.warn("WeCom: failed to persist agent exports sandbox binds", {
+      agentIds: result.updatedAgentIds,
+      error: err?.message || String(err),
+    });
+  }
+}
 
 const plugin = {
   id: "wecom",
@@ -24,6 +74,7 @@ const plugin = {
     logger.info("Registering WeCom WS plugin");
     setRuntime(api.runtime);
     setOpenclawConfig(api.config);
+    reconcileAgentExportsOnRegister(api);
     api.registerChannel({ plugin: wecomChannelPlugin });
     api.registerTool((ctx = {}) => {
       const messageChannel = ctx.messageChannel ?? ctx.channelId;

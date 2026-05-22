@@ -62,7 +62,7 @@ import {
   setWsClient,
   startMessageStateCleanup,
 } from "./ws-state.js";
-import { ensureDynamicAgentListed } from "./workspace-template.js";
+import { ensureDynamicAgentListed, resolveAgentExportsDirLocal } from "./workspace-template.js";
 import { listAccountIds, resolveAccount } from "./accounts.js";
 import { loadWelcomeMessagesFromFile } from "./welcome-messages-file.js";
 
@@ -135,12 +135,12 @@ function normalizeReasoningStreamText(text) {
 
 function buildWaitingModelContent(seconds) {
   const normalizedSeconds = Math.max(1, Number.parseInt(String(seconds ?? 1), 10) || 1);
-  return `<think>等待模型响应 ${normalizedSeconds}s`;
+  return "<think>等待模型响应" + normalizedSeconds + "s";
 }
 
 function buildWaitingModelReasoningText(seconds) {
   const normalizedSeconds = Math.max(1, Number.parseInt(String(seconds ?? 1), 10) || 1);
-  return `等待模型响应 ${normalizedSeconds}s`;
+  return "等待模型响应" + normalizedSeconds + "s";
 }
 
 function buildWsStreamContent({ reasoningText = "", visibleText = "", finish = false }) {
@@ -389,10 +389,12 @@ function resolveConfiguredReplyMediaLocalRoots(config) {
 }
 
 function resolveReplyMediaLocalRoots(config, agentId) {
-  const workspaceDir = resolveAgentWorkspaceDir(config, agentId || resolveDefaultAgentId(config));
+  const effectiveAgentId = agentId || resolveDefaultAgentId(config);
+  const workspaceDir = resolveAgentWorkspaceDir(config, effectiveAgentId);
+  const exportsDir = resolveAgentExportsDirLocal(effectiveAgentId, config);
   const browserMediaDir = path.join(resolveStateDir(), "media", "browser");
   const configuredRoots = resolveConfiguredReplyMediaLocalRoots(config);
-  return [...new Set([workspaceDir, browserMediaDir, ...configuredRoots].map((entry) => path.resolve(entry)))];
+  return [...new Set([workspaceDir, exportsDir, browserMediaDir, ...configuredRoots].map((entry) => path.resolve(entry)))];
 }
 
 function mergeReplyMediaUrls(...lists) {
@@ -417,7 +419,9 @@ function mergeReplyMediaUrls(...lists) {
 }
 
 function buildReplyMediaGuidance(config, agentId) {
-  const workspaceDir = resolveAgentWorkspaceDir(config, agentId || resolveDefaultAgentId(config));
+  const effectiveAgentId = agentId || resolveDefaultAgentId(config);
+  const workspaceDir = resolveAgentWorkspaceDir(config, effectiveAgentId);
+  const exportsDir = resolveAgentExportsDirLocal(effectiveAgentId, config);
   const browserMediaDir = path.join(resolveStateDir(), "media", "browser");
   const configuredRoots = resolveConfiguredReplyMediaLocalRoots(config);
   const qwenImageToolsConfig = config?.plugins?.entries?.wecom?.config?.qwenImageTools;
@@ -425,7 +429,10 @@ function buildReplyMediaGuidance(config, agentId) {
   const guidance = [
     WECOM_REPLY_MEDIA_GUIDANCE_HEADER,
     `Local reply files are allowed only under the current workspace: ${workspaceDir}`,
-    "Inside the agent sandbox, that same workspace is visible as /workspace.",
+    `Controlled writable exports root for this agent: ${exportsDir}`,
+    "Inside the agent sandbox, the workspace is visible as /workspace and generated downloads must use /workspace/exports/.",
+    "Generated downloadable files MUST be written under /workspace/exports/ before the final reply.",
+    "Do NOT write generated downloadable files directly under /workspace/; that sandbox root can be read-only.",
     `Browser-generated files are also allowed only under: ${browserMediaDir}`,
     "CRITICAL: Do NOT echo raw browser host paths from browser tools directly in the final reply.",
     "If a browser tool returns MEDIA:/... or FILE:/... under that browser media directory, call stage_browser_media first.",
@@ -433,9 +440,9 @@ function buildReplyMediaGuidance(config, agentId) {
     "Do NOT use the message tool with action=\"send\" or action=\"sendAttachment\" to deliver files back to the current WeCom chat/user; use MEDIA: or FILE: directives instead.",
     "CRITICAL: MEDIA: and FILE: directives MUST be placed INSIDE <final> tags. Directives placed outside <final> are silently discarded by the system and the file will never be sent.",
     "For images: put each image path on its own line INSIDE <final> tags as MEDIA:/abs/path.",
-    "If a local file is in the current sandbox workspace, use its /workspace/... path directly.",
+    "If a local file is already readable in the current sandbox workspace, use its /workspace/... path directly.",
     "For every non-image file (PDF, MD, DOC, DOCX, XLS, XLSX, CSV, ZIP, MP4, TXT, etc.): put it on its own line INSIDE <final> tags as FILE:/abs/path.",
-    "Example: <final>报告已生成，请查收。\\nFILE:/workspace/report.xlsx\\n</final> — or for a skill file: <final>\\nFILE:/workspace/skills/deep-research/SKILL.md\\n</final>",
+    "Example: <final>报告已生成，请查收。\\nFILE:/workspace/exports/report.xlsx\\n</final> — or for an existing skill file: <final>\\nFILE:/workspace/skills/deep-research/SKILL.md\\n</final>",
     "CRITICAL: Never use MEDIA: for non-image files. PDF must always use FILE:, never MEDIA:.",
     "CRITICAL: If a tool already returned a path prefixed with FILE: (e.g. FILE:/abs/path.pdf), keep the FILE: prefix exactly as-is. Do NOT change it to MEDIA:.",
     "Each directive MUST be on its own line with no other text on that line.",
@@ -498,8 +505,24 @@ function normalizeReplyMediaUrlForLoad(mediaUrl, config, agentId) {
     normalized = normalized.replace(/^sandbox:\/{0,2}/i, "/");
   }
 
+  const effectiveAgentId = agentId || resolveDefaultAgentId(config);
+
+  if (normalized === "/workspace/exports" || normalized.startsWith("/workspace/exports/")) {
+    const exportsDir = resolveAgentExportsDirLocal(effectiveAgentId, config);
+    const rel = normalized === "/workspace/exports" ? "" : normalized.slice("/workspace/exports/".length);
+    const resolved = rel
+      ? path.resolve(exportsDir, ...rel.split("/").filter(Boolean))
+      : path.resolve(exportsDir);
+    const normalizedExports = path.resolve(exportsDir) + path.sep;
+    if (resolved !== path.resolve(exportsDir) && !resolved.startsWith(normalizedExports)) {
+      logger.warn(`[WS] Blocked exports path traversal attempt: ${mediaUrl} resolved to ${resolved}`);
+      return "";
+    }
+    return resolved;
+  }
+
   if (normalized === "/workspace" || normalized.startsWith("/workspace/")) {
-    const workspaceDir = resolveAgentWorkspaceDir(config, agentId || resolveDefaultAgentId(config));
+    const workspaceDir = resolveAgentWorkspaceDir(config, effectiveAgentId);
     const rel = normalized === "/workspace" ? "" : normalized.slice("/workspace/".length);
     const resolved = rel
       ? path.resolve(workspaceDir, ...rel.split("/").filter(Boolean))
@@ -529,6 +552,7 @@ function buildBodyForAgent(body, config, agentId) {
     `Example: [[sender:${senderLabel}]]\\n你好`,
     "Do NOT add that header when replying in the current WeCom chat.",
     "To send files back to the current WeCom chat, do NOT use the message tool with action=\"send\" or action=\"sendAttachment\"; emit MEDIA:/... or FILE:/... directives on their own lines INSIDE <final> tags.",
+    "Generated downloadable files must be written under /workspace/exports/ and emitted as FILE:/workspace/exports/<filename>.",
   ].join("\n");
 
   return `${inlineRules}\n\n${body}`;
@@ -1065,6 +1089,38 @@ async function flushPendingRepliesViaAgentApi(account) {
         senderId: entry.senderId,
       });
     }
+  }
+}
+
+async function sendFinalReplyViaAgentApiFallback({ account, chatId, senderId, isGroupChat, text }) {
+  const finalText = String(text ?? "");
+  if (!finalText || !account?.agentCredentials) {
+    return false;
+  }
+
+  try {
+    applyAccountNetworkConfig(account);
+    const target = isGroupChat ? { chatId } : { toUser: senderId };
+    await agentSendText({
+      agent: account.agentCredentials,
+      ...target,
+      text: finalText,
+    });
+    recordOutboundActivity({ accountId: account.accountId });
+    logger.info(`[WS:${account.accountId}] Final reply delivered via Agent API fallback`, {
+      chatId,
+      senderId,
+      isGroupChat,
+      textLength: finalText.length,
+    });
+    return true;
+  } catch (sendError) {
+    logger.warn(`[WS:${account.accountId}] Agent API fallback for final reply failed: ${sendError.message}`, {
+      chatId,
+      senderId,
+      isGroupChat,
+    });
+    return false;
   }
 }
 
@@ -2059,18 +2115,35 @@ async function processWsMessage({
           });
         }
       } catch (sendError) {
-        logger.warn(`[WS] Final reply send failed, enqueuing for retry: ${sendError.message}`, {
+        logger.warn(`[WS] Final reply send failed, attempting Agent API fallback: ${sendError.message}`, {
           accountId: account.accountId,
           chatId,
           senderId,
         });
         if (state.accumulatedText) {
-          enqueuePendingReply(account.accountId, {
-            text: state.accumulatedText,
-            senderId,
+          const deliveredViaAgentApi = await sendFinalReplyViaAgentApiFallback({
+            account,
             chatId,
+            senderId,
             isGroupChat,
+            text: state.accumulatedText,
           });
+          if (deliveredViaAgentApi) {
+            perfState.finalReplySentAt = Date.now();
+            logPerf("final_reply_sent", {
+              textLength: state.accumulatedText.length,
+              hasMedia: state.hasMedia,
+              hasMediaFailed: state.hasMediaFailed,
+              fallbackTransport: "agent_api",
+            });
+          } else {
+            enqueuePendingReply(account.accountId, {
+              text: state.accumulatedText,
+              senderId,
+              chatId,
+              isGroupChat,
+            });
+          }
         }
       }
       safeCleanup();
@@ -2099,12 +2172,21 @@ async function processWsMessage({
       } catch (finishErr) {
         logger.error(`[WS] Failed to finish thinking stream after dispatch error: ${finishErr.message}`);
         if (state.accumulatedText) {
-          enqueuePendingReply(account.accountId, {
-            text: state.accumulatedText,
-            senderId,
+          const deliveredViaAgentApi = await sendFinalReplyViaAgentApiFallback({
+            account,
             chatId,
+            senderId,
             isGroupChat,
+            text: state.accumulatedText,
           });
+          if (!deliveredViaAgentApi) {
+            enqueuePendingReply(account.accountId, {
+              text: state.accumulatedText,
+              senderId,
+              chatId,
+              isGroupChat,
+            });
+          }
         }
       }
       safeCleanup();

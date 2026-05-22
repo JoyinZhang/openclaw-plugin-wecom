@@ -557,6 +557,51 @@ describe("WS e2e", () => {
     }
   });
 
+  it("falls back to Agent API when a final group WS reply send fails", async () => {
+    const api = await createAgentApiServer();
+    const harness = await startHarness({
+      configOverrides: {
+        agent: {
+          corpId: `corp-${randomUUID()}`,
+          corpSecret: "agent-secret",
+          agentId: "100001",
+        },
+        network: {
+          apiBaseUrl: api.apiBaseUrl,
+        },
+      },
+      replyPayloadFactory: () => ({ text: "群回复兜底" }),
+    });
+    const originalReplyStream = harness.wsClient.replyStream.bind(harness.wsClient);
+    harness.wsClient.replyStream = async (frame, streamId, content, finish = false, msgItem) => {
+      if (finish) {
+        throw new Error("WS client is not connected");
+      }
+      return originalReplyStream(frame, streamId, content, finish, msgItem);
+    };
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          chattype: "group",
+          chatid: "wr-group-final-fallback",
+          from: { userid: "lirui" },
+          msgtype: "text",
+          text: { content: "@bot 你好" },
+        }),
+      );
+
+      await eventually(() => assert.equal(api.calls.appchatSends.length, 1));
+      assert.equal(api.calls.appchatSends[0].chatid, "wr-group-final-fallback");
+      assert.equal(api.calls.appchatSends[0].msgtype, "text");
+      assert.equal(api.calls.appchatSends[0].text.content, "群回复兜底");
+    } finally {
+      await harness.stop();
+      await api.close();
+    }
+  });
+
   it("covers inbound image messages end-to-end", async () => {
     const imageUrl = "https://example.com/input.png";
     const harness = await startHarness({
@@ -1288,7 +1333,7 @@ describe("WS e2e", () => {
 
       const [thinkingFrame, streamingFrame, finalFrame] = harness.wsClient.replyStreamCalls;
 
-      assert.equal(thinkingFrame.content, "<think>等待模型响应 1s");
+      assert.equal(thinkingFrame.content, "<think>等待模型响应1s");
       assert.equal(thinkingFrame.finish, false);
 
       assert.equal(streamingFrame.streamId, thinkingFrame.streamId);
@@ -1329,7 +1374,7 @@ describe("WS e2e", () => {
       const [thinkingFrame, reasoningFrame1, reasoningFrame2, finalFrame] =
         harness.wsClient.replyStreamCalls;
 
-      assert.equal(thinkingFrame.content, "<think>等待模型响应 1s");
+      assert.equal(thinkingFrame.content, "<think>等待模型响应1s");
       assert.equal(thinkingFrame.finish, false);
 
       assert.equal(reasoningFrame1.streamId, thinkingFrame.streamId);
@@ -1376,11 +1421,11 @@ describe("WS e2e", () => {
 
       const [waiting1, waiting2, reasoningFrame, finalFrame] = harness.wsClient.replyStreamCalls;
 
-      assert.equal(waiting1.content, "<think>等待模型响应 1s");
+      assert.equal(waiting1.content, "<think>等待模型响应1s");
       assert.equal(waiting1.finish, false);
 
       assert.equal(waiting2.streamId, waiting1.streamId);
-      assert.equal(waiting2.content, "<think>等待模型响应 2s");
+      assert.equal(waiting2.content, "<think>等待模型响应2s");
       assert.equal(waiting2.finish, false);
 
       assert.equal(reasoningFrame.streamId, waiting1.streamId);

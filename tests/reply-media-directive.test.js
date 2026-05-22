@@ -99,6 +99,7 @@ describe("buildBodyForAgent", () => {
     assert.ok(result.includes("[WeCom agent rules]"));
     assert.ok(result.includes("[[sender:test-agent]]"));
     assert.ok(result.includes("MEDIA:/..."));
+    assert.ok(result.includes("/workspace/exports/"));
     assert.ok(result.endsWith("hello world"));
   });
 
@@ -136,6 +137,10 @@ describe("buildReplyMediaGuidance", () => {
     assert.ok(guidance.includes('action="sendAttachment"'));
     assert.ok(guidance.includes("PDF must always use FILE:"));
     assert.ok(guidance.includes("/workspace"));
+    assert.ok(guidance.includes("Generated downloadable files MUST be written under /workspace/exports/"));
+    assert.ok(guidance.includes("FILE:/workspace/exports/report.xlsx"));
+    assert.ok(guidance.includes("Do NOT write generated downloadable files directly under /workspace/"));
+    assert.ok(!guidance.includes("FILE:/workspace/report.xlsx"));
     assert.ok(guidance.includes("SKILL.md"));
     assert.ok(guidance.includes("path prefixed with FILE:"));
     assert.ok(guidance.includes("its own line"));
@@ -225,6 +230,7 @@ describe("resolveReplyMediaLocalRoots", () => {
     );
     assert.ok(roots.includes("/tmp/reply-media"));
     assert.ok(roots.includes(path.join(os.homedir(), ".openclaw", "workspace-test-agent")));
+    assert.ok(roots.includes(path.join("/data/openclaw", "exports", "test-agent")));
     assert.ok(roots.includes(path.join(os.homedir(), ".openclaw", "media", "browser")));
   });
 
@@ -291,6 +297,26 @@ describe("normalizeReplyMediaUrlForLoad", () => {
         agents: {
           defaults: { workspace: "/data/openclaw/workspace" },
           list: [{ id: "main" }, { id: "test-agent" }],
+        },
+      },
+      "test-agent",
+    );
+    assert.equal(normalized, expected);
+  });
+
+  it("rewrites /workspace/exports paths into the agent exports dir", () => {
+    const expected = path.join("/data/openclaw", "exports", "test-agent", "excel-xlsx-skill.zip");
+    const normalized = normalizeReplyMediaUrlForLoad("/workspace/exports/excel-xlsx-skill.zip", {}, "test-agent");
+    assert.equal(normalized, expected);
+  });
+
+  it("honors configured workspaceExportsRoot for /workspace/exports paths", () => {
+    const expected = path.join("/tmp/reply-exports", "test-agent", "report.xlsx");
+    const normalized = normalizeReplyMediaUrlForLoad(
+      "/workspace/exports/report.xlsx",
+      {
+        channels: {
+          wecom: { workspaceExportsRoot: "/tmp/reply-exports" },
         },
       },
       "test-agent",
