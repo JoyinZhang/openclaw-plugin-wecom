@@ -13,6 +13,7 @@
         "LICENSE",
         "CONTRIBUTING.md",
         "skills",
+        "scripts",
         "think-parser.js",
         "utils.js",
         "openclaw.plugin.json"
