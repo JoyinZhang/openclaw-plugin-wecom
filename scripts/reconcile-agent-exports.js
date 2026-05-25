@@ -33,10 +33,12 @@ function defaultConfigPath() {
 function printHelp() {
   console.log(`Usage: node scripts/reconcile-agent-exports.js [--config /path/openclaw.json] [--dry-run]
 
-Ensures every non-main OpenClaw agent has a scoped sandbox export bind:
-  <agent workspace>/exports:/workspace/exports:rw
+Reconciles WeCom dynamic-agent sandbox layout so every non-main agent uses:
+  - OpenClaw core-managed rw /workspace from the agent workspace
+  - dedicated /workspace/exports bind under the configured exports root
+  - shared skills mounted read-only outside /workspace/skills
 
-The script also creates the host exports directories with sandbox-user write permissions.`);
+The script also normalizes the sandbox defaults used for future dynamic agents.`);
 }
 
 function writeJsonAtomic(filePath, data) {
@@ -67,10 +69,13 @@ try {
   }
 
   if (result.changed) {
-    const prefix = args.dryRun ? "Would update agents" : "Updated agents";
-    console.log(`${prefix}: ${result.updatedAgentIds.join(", ")}`);
+    const prefix = args.dryRun ? "Would reconcile agents" : "Reconciled agents";
+    console.log(`${prefix}: ${result.updatedAgentIds.join(", ") || "(config defaults only)"}`);
+    if (result.defaultsChanged) {
+      console.log(args.dryRun ? "Would update sandbox defaults for dynamic-agent isolation." : "Updated sandbox defaults for dynamic-agent isolation.");
+    }
   } else {
-    console.log("No agent exports bind changes needed.");
+    console.log("No WeCom dynamic-agent sandbox changes needed.");
   }
 } catch (err) {
   console.error(err?.message || String(err));

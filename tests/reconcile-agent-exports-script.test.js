@@ -39,7 +39,8 @@ describe("reconcile-agent-exports script", () => {
 
       const cfg = JSON.parse(readFileSync(configPath, "utf8"));
       const exportsDir = join(exportsRoot, "wecom-dm-cli");
-      assert.match(output, /Updated agents: wecom-dm-cli/);
+      assert.match(output, /Reconciled agents: wecom-dm-cli/);
+      assert.match(output, /Updated sandbox defaults for dynamic-agent isolation\./);
       assert.equal(existsSync(exportsDir), true);
       assert.equal((statSync(exportsDir).mode & 0o777), 0o700);
       assert.deepEqual(cfg.agents.list[1].sandbox.docker.binds, [`${exportsDir}:/workspace/exports:rw`]);

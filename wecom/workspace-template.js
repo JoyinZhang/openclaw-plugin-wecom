@@ -49,41 +49,252 @@ const TEMPLATE_STATE_DIRNAME = ".openclaw";
 const TEMPLATE_STATE_FILENAME = "wecom-template-state.json";
 const TEMPLATE_STATE_VERSION = 1;
 
-const DEFAULT_AGENT_EXPORTS_ROOT = "/data/openclaw/exports";
-const AGENT_EXPORTS_CONTAINER_PATH = "/workspace/exports";
-const SANDBOX_UID = typeof process.getuid === "function" ? process.getuid() : 0;
-const SANDBOX_GID = typeof process.getgid === "function" ? process.getgid() : 0;
 
-function ensureSandboxWritableDirectory(dir) {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+const DEFAULT_AGENT_EXPORTS_ROOT = "/data/openclaw/exports";
+const DEFAULT_SHARED_SKILLS_ROOT = "/data/openclaw/skills";
+const DEFAULT_SANDBOX_UID = 1000;
+const DEFAULT_SANDBOX_GID = 1000;
+const AGENT_WORKSPACE_CONTAINER_PATH = "/workspace";
+const AGENT_SKILLS_CONTAINER_PATH = "/workspace/skills";
+const AGENT_EXPORTS_CONTAINER_PATH = "/workspace/exports";
+
+function parseOwnershipId(value, fallback) {
+  const parsed = Number.parseInt(String(value ?? "").trim(), 10);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function resolveSandboxOwner(config = {}) {
+  const channelConfig = config?.channels?.wecom;
+  const uid = parseOwnershipId(
+    channelConfig?.sandboxUid ??
+      channelConfig?.config?.sandboxUid ??
+      process.env.WECOM_SANDBOX_UID ??
+      process.env.OPENCLAW_SANDBOX_UID,
+    DEFAULT_SANDBOX_UID,
+  );
+  const gid = parseOwnershipId(
+    channelConfig?.sandboxGid ??
+      channelConfig?.config?.sandboxGid ??
+      process.env.WECOM_SANDBOX_GID ??
+      process.env.OPENCLAW_SANDBOX_GID,
+    DEFAULT_SANDBOX_GID,
+  );
+  return { uid, gid };
+}
+
+function ensureSandboxOwnedDirectory(dir, config, mode = 0o700) {
+  const owner = resolveSandboxOwner(config);
+  mkdirSync(dir, { recursive: true, mode });
   try {
-    chmodSync(dir, 0o700);
+    chmodSync(dir, mode);
   } catch (err) {
-    logger.debug("WeCom: failed to chmod sandbox exports directory", {
+    logger.debug("WeCom: failed to chmod sandbox-managed directory", {
       dir,
+      mode,
       error: err?.message || String(err),
     });
   }
   try {
-    chownSync(dir, SANDBOX_UID, SANDBOX_GID);
+    chownSync(dir, owner.uid, owner.gid);
   } catch (err) {
-    logger.debug("WeCom: failed to chown sandbox exports directory", {
+    logger.debug("WeCom: failed to chown sandbox-managed directory", {
       dir,
-      uid: SANDBOX_UID,
-      gid: SANDBOX_GID,
+      uid: owner.uid,
+      gid: owner.gid,
       error: err?.message || String(err),
     });
   }
+  return owner;
+}
+
+function chownTreeRecursive(rootDir, owner) {
+  if (!existsSync(rootDir)) {
+    return;
+  }
+
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) {
+      continue;
+    }
+
+    let currentStat;
+    try {
+      currentStat = statSync(current);
+    } catch (err) {
+      logger.debug("WeCom: failed to stat sandbox-managed path", {
+        dir: current,
+        error: err?.message || String(err),
+      });
+      continue;
+    }
+
+    try {
+      chownSync(current, owner.uid, owner.gid);
+    } catch (err) {
+      logger.debug("WeCom: failed to chown sandbox-managed path", {
+        dir: current,
+        uid: owner.uid,
+        gid: owner.gid,
+        error: err?.message || String(err),
+      });
+    }
+
+    if (!currentStat.isDirectory()) {
+      continue;
+    }
+
+    let children = [];
+    try {
+      children = readdirSync(current);
+    } catch (err) {
+      logger.debug("WeCom: failed to read sandbox-managed directory", {
+        dir: current,
+        error: err?.message || String(err),
+      });
+      continue;
+    }
+
+    for (const child of children) {
+      stack.push(join(current, child));
+    }
+  }
+}
+
+function ensureSandboxOwnedTree(dir, config, mode = 0o700) {
+  const owner = ensureSandboxOwnedDirectory(dir, config, mode);
+  chownTreeRecursive(dir, owner);
 }
 
 const AGENT_WORKSPACES_ROOT = "/data/openclaw/workspaces";
 
-function isWorkspaceExportsBind(bind) {
-  return String(bind || "").includes(`:${AGENT_EXPORTS_CONTAINER_PATH}:`);
+function bindTargetsContainerPath(bind, containerPath) {
+  return String(bind || "").includes(`:${containerPath}:`);
 }
 
-function isAgentSkillsBind(bind, skillsDir) {
-  return String(bind || "").includes(`${skillsDir}:`);
+function isWorkspaceRootBind(bind) {
+  return bindTargetsContainerPath(bind, AGENT_WORKSPACE_CONTAINER_PATH);
+}
+
+function isWorkspaceExportsBind(bind) {
+  return bindTargetsContainerPath(bind, AGENT_EXPORTS_CONTAINER_PATH);
+}
+
+function isAgentSkillsBind(bind) {
+  return bindTargetsContainerPath(bind, AGENT_SKILLS_CONTAINER_PATH);
+}
+
+function resolveSharedSkillsRootLocal(config = {}) {
+  const channelConfig = config?.channels?.wecom;
+  const configuredRoot =
+    channelConfig?.sharedSkillsRoot ?? channelConfig?.config?.sharedSkillsRoot ?? process.env.WECOM_SHARED_SKILLS_ROOT;
+  return resolve(expandTilde(String(configuredRoot || DEFAULT_SHARED_SKILLS_ROOT).trim()));
+}
+
+function ensureSharedSkillsExtraDir(cfg) {
+  const sharedSkillsRoot = resolveSharedSkillsRootLocal(cfg);
+  const existingExtraDirs = Array.isArray(cfg?.skills?.load?.extraDirs) ? cfg.skills.load.extraDirs : [];
+  const hasSharedSkillsDir = existingExtraDirs.some(
+    (dir) => resolve(expandTilde(String(dir || "").trim())) === sharedSkillsRoot,
+  );
+  if (hasSharedSkillsDir) {
+    return false;
+  }
+
+  cfg.skills = {
+    ...(cfg.skills || {}),
+    load: {
+      ...(cfg.skills?.load || {}),
+      extraDirs: [...existingExtraDirs, sharedSkillsRoot],
+    },
+  };
+  return true;
+}
+
+function ensureSharedSkillsSandboxDefaults(cfg) {
+  if (!cfg.agents || typeof cfg.agents !== "object") {
+    cfg.agents = {};
+  }
+  if (!cfg.agents.defaults || typeof cfg.agents.defaults !== "object") {
+    cfg.agents.defaults = {};
+  }
+
+  const defaults = cfg.agents.defaults;
+  const sandbox = defaults.sandbox && typeof defaults.sandbox === "object" ? defaults.sandbox : {};
+  const docker = sandbox.docker && typeof sandbox.docker === "object" ? sandbox.docker : {};
+  let changed = false;
+
+  if (sandbox.workspaceAccess !== "rw") {
+    sandbox.workspaceAccess = "rw";
+    changed = true;
+  }
+
+  const sharedSkillsRoot = resolveSharedSkillsRootLocal(cfg);
+  const desiredSharedSkillsBind = `${sharedSkillsRoot}:${sharedSkillsRoot}:ro`;
+  const existingBinds = Array.isArray(docker.binds) ? docker.binds : [];
+  const nextBinds = existingBinds.filter(
+    (bind) => !isAgentSkillsBind(bind) && !bindTargetsContainerPath(bind, sharedSkillsRoot),
+  );
+  nextBinds.push(desiredSharedSkillsBind);
+
+  const bindsChanged =
+    existingBinds.length !== nextBinds.length || existingBinds.some((bind, index) => bind !== nextBinds[index]);
+  if (bindsChanged) {
+    docker.binds = nextBinds;
+    changed = true;
+  }
+
+  sandbox.docker = docker;
+  defaults.sandbox = sandbox;
+
+  if (ensureSharedSkillsExtraDir(cfg)) {
+    changed = true;
+  }
+
+  return changed;
+}
+
+export function ensureAgentWorkspaceSandboxBind(cfg, agentId) {
+  const normalizedId = String(agentId || "").trim().toLowerCase();
+  if (!normalizedId || normalizedId === "main") {
+    return false;
+  }
+
+  if (!cfg.agents || typeof cfg.agents !== "object") {
+    cfg.agents = {};
+  }
+  const list = Array.isArray(cfg.agents.list) ? cfg.agents.list : [];
+  const entry = list.find((agent) => agent?.id && String(agent.id).trim().toLowerCase() === normalizedId);
+  if (!entry) {
+    return false;
+  }
+
+  const workspacePath = `${AGENT_WORKSPACES_ROOT}/${normalizedId}`;
+  let changed = false;
+  if (!entry.workspace) {
+    entry.workspace = workspacePath;
+    changed = true;
+  }
+
+  ensureSandboxOwnedTree(resolveAgentWorkspaceDirLocal(normalizedId, cfg), cfg, 0o700);
+
+  const existingBinds = Array.isArray(entry.sandbox?.docker?.binds) ? entry.sandbox.docker.binds : [];
+  const nextBinds = existingBinds.filter((bind) => !isWorkspaceRootBind(bind));
+  const bindsChanged =
+    existingBinds.length !== nextBinds.length || existingBinds.some((bind, index) => bind !== nextBinds[index]);
+  if (!bindsChanged) {
+    return changed;
+  }
+
+  entry.sandbox = {
+    ...(entry.sandbox || {}),
+    docker: {
+      ...(entry.sandbox?.docker || {}),
+      binds: nextBinds,
+    },
+  };
+  return true;
 }
 
 export function ensureAgentSkillsSandboxBind(cfg, agentId) {
@@ -101,26 +312,14 @@ export function ensureAgentSkillsSandboxBind(cfg, agentId) {
     return false;
   }
 
-  const workspacePath = `${AGENT_WORKSPACES_ROOT}/${normalizedId}`;
-  const skillsDir = `${workspacePath}/skills`;
+  const workspacePath = resolveAgentWorkspaceDirLocal(normalizedId, cfg);
+  ensureSandboxOwnedTree(join(workspacePath, "skills"), cfg, 0o700);
 
-  // Set workspace if not already set
-  if (!entry.workspace) {
-    entry.workspace = workspacePath;
-  }
-
-  // Create skills directory with root:root ownership for container compat
-  ensureSandboxWritableDirectory(skillsDir);
-
-  // Add skills bind
-  const desiredBind = `${skillsDir}:${skillsDir}:rw`;
   const existingBinds = Array.isArray(entry.sandbox?.docker?.binds) ? entry.sandbox.docker.binds : [];
-  const nextBinds = existingBinds.filter((bind) => !isAgentSkillsBind(bind, skillsDir));
-  nextBinds.push(desiredBind);
-
-  const unchanged =
-    existingBinds.length === nextBinds.length && existingBinds.every((bind, index) => bind === nextBinds[index]);
-  if (unchanged) {
+  const nextBinds = existingBinds.filter((bind) => !isAgentSkillsBind(bind));
+  const bindsChanged =
+    existingBinds.length !== nextBinds.length || existingBinds.some((bind, index) => bind !== nextBinds[index]);
+  if (!bindsChanged) {
     return false;
   }
 
@@ -162,7 +361,7 @@ export function ensureAgentExportsSandboxBind(cfg, agentId) {
   }
 
   const exportsDir = resolveAgentExportsDirLocal(normalizedId, cfg);
-  ensureSandboxWritableDirectory(exportsDir);
+  ensureSandboxOwnedTree(exportsDir, cfg, 0o700);
 
   const desiredBind = `${exportsDir}:${AGENT_EXPORTS_CONTAINER_PATH}:rw`;
   const existingBinds = Array.isArray(entry.sandbox?.docker?.binds) ? entry.sandbox.docker.binds : [];
@@ -186,6 +385,7 @@ export function ensureAgentExportsSandboxBind(cfg, agentId) {
 }
 
 export function reconcileAgentExportsSandboxBinds(cfg) {
+  const defaultsChanged = ensureSharedSkillsSandboxDefaults(cfg);
   const list = Array.isArray(cfg?.agents?.list) ? cfg.agents.list : [];
   const updatedAgentIds = [];
   for (const entry of list) {
@@ -193,13 +393,17 @@ export function reconcileAgentExportsSandboxBinds(cfg) {
     if (!agentId || agentId === "main") {
       continue;
     }
-    if (ensureAgentExportsSandboxBind(cfg, agentId)) {
+    const workspaceChanged = ensureAgentWorkspaceSandboxBind(cfg, agentId);
+    const skillsChanged = ensureAgentSkillsSandboxBind(cfg, agentId);
+    const exportsChanged = ensureAgentExportsSandboxBind(cfg, agentId);
+    if (workspaceChanged || skillsChanged || exportsChanged) {
       updatedAgentIds.push(agentId);
     }
   }
 
   return {
-    changed: updatedAgentIds.length > 0,
+    changed: defaultsChanged || updatedAgentIds.length > 0,
+    defaultsChanged,
     updatedAgentIds,
   };
 }
@@ -474,6 +678,7 @@ export function seedAgentWorkspace(agentId, config, overrideTemplateDir) {
     state.templateDir = templateDir;
     state.templateMtimeMs = templateMaxMtimeMs;
     writeTemplateState(workspaceDir, state);
+    ensureSandboxOwnedTree(workspaceDir, config, 0o700);
   } catch (err) {
     logger.warn("WeCom: failed to seed agent workspace", {
       agentId,
@@ -583,18 +788,26 @@ export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId
       }
 
       // Upsert into in-memory config so the running gateway sees it immediately.
+      const defaultsChanged = ensureSharedSkillsSandboxDefaults(openclawConfig);
       const agentEntryChanged = upsertAgentIdOnlyEntry(openclawConfig, normalizedId, baseAgentId);
+      const workspaceBindChanged = ensureAgentWorkspaceSandboxBind(openclawConfig, normalizedId);
       const exportsBindChanged = ensureAgentExportsSandboxBind(openclawConfig, normalizedId);
       const skillsBindChanged = ensureAgentSkillsSandboxBind(openclawConfig, normalizedId);
-      const changed = agentEntryChanged || exportsBindChanged || skillsBindChanged;
+      const changed = defaultsChanged || agentEntryChanged || workspaceBindChanged || exportsBindChanged || skillsBindChanged;
+      if (defaultsChanged) {
+        logger.info("WeCom: sandbox defaults reconciled for dynamic agent isolation", { agentId: normalizedId });
+      }
       if (agentEntryChanged) {
         logger.info("WeCom: dynamic agent added to in-memory agents.list", { agentId: normalizedId });
       }
+      if (workspaceBindChanged) {
+        logger.info("WeCom: dynamic agent workspace config reconciled", { agentId: normalizedId });
+      }
       if (exportsBindChanged) {
-        logger.info("WeCom: dynamic agent exports bind added to in-memory agents.list", { agentId: normalizedId });
+        logger.info("WeCom: dynamic agent exports bind reconciled", { agentId: normalizedId });
       }
       if (skillsBindChanged) {
-        logger.info("WeCom: dynamic agent skills bind added to in-memory agents.list", { agentId: normalizedId });
+        logger.info("WeCom: dynamic agent skills config reconciled", { agentId: normalizedId });
       }
       if (changed) {
 

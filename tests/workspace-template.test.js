@@ -154,12 +154,18 @@ describe("upsertAgentIdOnlyEntry", () => {
 
 describe("agent exports sandbox bind", () => {
   let originalStateDir;
+  let originalSandboxUid;
+  let originalSandboxGid;
   let stateDir;
 
   beforeEach(() => {
     originalStateDir = process.env.OPENCLAW_STATE_DIR;
+    originalSandboxUid = process.env.WECOM_SANDBOX_UID;
+    originalSandboxGid = process.env.WECOM_SANDBOX_GID;
     stateDir = mkdtempSync(join(tmpdir(), "exports-state-"));
     process.env.OPENCLAW_STATE_DIR = stateDir;
+    process.env.WECOM_SANDBOX_UID = typeof process.getuid === "function" ? String(process.getuid()) : "1000";
+    process.env.WECOM_SANDBOX_GID = typeof process.getgid === "function" ? String(process.getgid()) : "1000";
   });
 
   afterEach(() => {
@@ -167,6 +173,16 @@ describe("agent exports sandbox bind", () => {
       delete process.env.OPENCLAW_STATE_DIR;
     } else {
       process.env.OPENCLAW_STATE_DIR = originalStateDir;
+    }
+    if (originalSandboxUid === undefined) {
+      delete process.env.WECOM_SANDBOX_UID;
+    } else {
+      process.env.WECOM_SANDBOX_UID = originalSandboxUid;
+    }
+    if (originalSandboxGid === undefined) {
+      delete process.env.WECOM_SANDBOX_GID;
+    } else {
+      process.env.WECOM_SANDBOX_GID = originalSandboxGid;
     }
     rmSync(stateDir, { recursive: true, force: true });
   });
@@ -269,6 +285,77 @@ describe("agent exports sandbox bind", () => {
     assert.equal(changed, true);
     assert.equal(existsSync(exportsDir), true);
     assert.deepEqual(cfg.agents.list[1].sandbox.docker.binds, [`${exportsDir}:/workspace/exports:rw`]);
+  });
+
+  it("reconciles sandbox defaults to use rw workspaces and shared skills extraDirs", () => {
+    const exportsRoot = join(stateDir, "exports-root");
+    const cfg = {
+      channels: { wecom: { workspaceExportsRoot: exportsRoot } },
+      agents: {
+        defaults: {
+          sandbox: {
+            workspaceAccess: "none",
+            docker: {
+              binds: [
+                "/data/openclaw/media/inbound:/media/inbound:ro",
+                "/data/openclaw/skills:/workspace/skills:ro",
+              ],
+            },
+          },
+        },
+        list: [{ id: "main", heartbeat: {} }, { id: "wecom-dm-a", heartbeat: {} }],
+      },
+    };
+
+    const result = reconcileAgentExportsSandboxBinds(cfg);
+
+    assert.equal(result.changed, true);
+    assert.equal(result.defaultsChanged, true);
+    assert.equal(cfg.agents.defaults.sandbox.workspaceAccess, "rw");
+    assert.deepEqual(cfg.skills.load.extraDirs, ["/data/openclaw/skills"]);
+    assert.deepEqual(cfg.agents.defaults.sandbox.docker.binds, [
+      "/data/openclaw/media/inbound:/media/inbound:ro",
+      "/data/openclaw/skills:/data/openclaw/skills:ro",
+    ]);
+  });
+
+  it("removes legacy per-agent workspace and skills binds while preserving other binds", () => {
+    const exportsRoot = join(stateDir, "exports-root");
+    const workspaceRoot = join(stateDir, "workspaces");
+    const workspaceDir = join(workspaceRoot, "wecom-dm-user5");
+    const cfg = {
+      channels: { wecom: { workspaceExportsRoot: exportsRoot } },
+      agents: {
+        list: [
+          { id: "main", heartbeat: {} },
+          {
+            id: "wecom-dm-user5",
+            workspace: workspaceDir,
+            heartbeat: {},
+            sandbox: {
+              docker: {
+                binds: [
+                  `${workspaceDir}:/workspace:rw`,
+                  `${workspaceDir}/skills:/workspace/skills:rw`,
+                  "/data/shared:/data/shared:ro",
+                ],
+              },
+            },
+          },
+        ],
+      },
+    };
+
+    const result = reconcileAgentExportsSandboxBinds(cfg);
+
+    const entry = cfg.agents.list[1];
+    const exportsDir = join(exportsRoot, "wecom-dm-user5");
+    assert.equal(result.changed, true);
+    assert.deepEqual(entry.sandbox.docker.binds, [
+      "/data/shared:/data/shared:ro",
+      `${exportsDir}:/workspace/exports:rw`,
+    ]);
+    assert.equal(existsSync(join(workspaceDir, "skills")), true);
   });
 
   it("reconciles every non-main agent and skips main", () => {

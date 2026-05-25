@@ -16,28 +16,32 @@ import { createCallbackHandler } from "./wecom/callback-inbound.js";
 import { prepareWecomMessageToolParams } from "./wecom/outbound-sender-protocol.js";
 import { reconcileAgentExportsSandboxBinds } from "./wecom/workspace-template.js";
 
-function reconcileAgentExportsOnRegister(api) {
+
+function reconcileAgentSandboxConfigOnRegister(api) {
   const result = reconcileAgentExportsSandboxBinds(api.config);
   if (!result.changed) {
     return;
   }
 
-  logger.info("WeCom: reconciled agent exports sandbox binds", {
+  logger.info("WeCom: reconciled agent sandbox config", {
     agentIds: result.updatedAgentIds,
+    defaultsChanged: result.defaultsChanged === true,
   });
 
   const configRuntime = api.runtime?.config;
   if (!configRuntime?.writeConfigFile) {
-    logger.warn("WeCom: agent exports sandbox binds updated in memory but config write runtime is unavailable", {
+    logger.warn("WeCom: agent sandbox config updated in memory but config write runtime is unavailable", {
       agentIds: result.updatedAgentIds,
+      defaultsChanged: result.defaultsChanged === true,
     });
     return;
   }
 
   const hasChannels = api.config?.channels && typeof api.config.channels === "object";
   if (!hasChannels) {
-    logger.warn("WeCom: skipping config write for agent exports binds because config is missing channels", {
+    logger.warn("WeCom: skipping config write for agent sandbox config because config is missing channels", {
       agentIds: result.updatedAgentIds,
+      defaultsChanged: result.defaultsChanged === true,
       keys: Object.keys(api.config || {}),
     });
     return;
@@ -47,19 +51,22 @@ function reconcileAgentExportsOnRegister(api) {
     const writeResult = configRuntime.writeConfigFile(api.config);
     Promise.resolve(writeResult)
       .then(() => {
-        logger.info("WeCom: persisted agent exports sandbox binds", {
+        logger.info("WeCom: persisted agent sandbox config", {
           agentIds: result.updatedAgentIds,
+          defaultsChanged: result.defaultsChanged === true,
         });
       })
       .catch((err) => {
-        logger.warn("WeCom: failed to persist agent exports sandbox binds", {
+        logger.warn("WeCom: failed to persist agent sandbox config", {
           agentIds: result.updatedAgentIds,
+          defaultsChanged: result.defaultsChanged === true,
           error: err?.message || String(err),
         });
       });
   } catch (err) {
-    logger.warn("WeCom: failed to persist agent exports sandbox binds", {
+    logger.warn("WeCom: failed to persist agent sandbox config", {
       agentIds: result.updatedAgentIds,
+      defaultsChanged: result.defaultsChanged === true,
       error: err?.message || String(err),
     });
   }
@@ -74,7 +81,7 @@ const plugin = {
     logger.info("Registering WeCom WS plugin");
     setRuntime(api.runtime);
     setOpenclawConfig(api.config);
-    reconcileAgentExportsOnRegister(api);
+    reconcileAgentSandboxConfigOnRegister(api);
     api.registerChannel({ plugin: wecomChannelPlugin });
     api.registerTool((ctx = {}) => {
       const messageChannel = ctx.messageChannel ?? ctx.channelId;

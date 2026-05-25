@@ -72,6 +72,10 @@ describe("createPersistentReqIdStore", () => {
     await store1.flush();
     store1.destroy();
 
+    const data = JSON.parse(await readFile(storePath, "utf8"));
+    data.chat1.updatedAt = Date.now() - 1;
+    await writeFile(storePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+
     const store2 = createPersistentReqIdStore("test", { storePath, ttlMs: 0 });
     await store2.warmup();
     assert.equal(store2.size, 0);
