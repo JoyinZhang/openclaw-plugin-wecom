@@ -92,6 +92,32 @@ describe("downloadCallbackMedia", () => {
     }
   });
 
+  it("can save callback media directly into an agent imports directory", async () => {
+    const server = await startWecomTestServer();
+    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "wecom-imports-workspace-"));
+    createdDirs.push(workspaceDir);
+    setApiBaseUrl(server.baseUrl);
+
+    try {
+      const importsDir = path.join(workspaceDir, "imports");
+      const result = await downloadCallbackMedia({
+        agent: { corpId: `corp-${Date.now()}-imports`, corpSecret: "secret", agentId: 100003 },
+        mediaId: "MEDIA_003",
+        type: "image",
+        importsDir,
+        config: {},
+      });
+
+      assert.match(result.path, /^imports\/wecom-.*-callback\.png$/);
+      assert.equal(result.workspaceDir, workspaceDir);
+      assert.equal(result.contentType, "image/png");
+      const content = await readFile(path.join(workspaceDir, result.path));
+      assert.equal(content.toString("utf8"), server.pngBody.toString("utf8"));
+    } finally {
+      await server.close();
+    }
+  });
+
   it("falls back to the managed OpenClaw media directory instead of /tmp", async () => {
     const server = await startWecomTestServer();
     const stateDir = await mkdtemp(path.join(os.tmpdir(), "wecom-callback-state-"));

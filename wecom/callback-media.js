@@ -2,15 +2,21 @@
  * WeCom self-built app callback media downloader.
  *
  * Downloads inbound media (image/voice/file) from WeCom via the
- * Agent API `/cgi-bin/media/get` endpoint using the access token
- * obtained from the self-built app credentials.
+ * Agent API media/get endpoint using the access token obtained from
+ * the self-built app credentials.
  */
 
 import path from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
 import { logger } from "../logger.js";
 import { getAccessToken } from "./agent-api.js";
 import { wecomFetch } from "./http.js";
 import { AGENT_API_ENDPOINTS, CALLBACK_MEDIA_DOWNLOAD_TIMEOUT_MS } from "./constants.js";
+
+function sanitizeCallbackFilename(filename, fallback) {
+  const base = path.basename(String(filename || fallback || "file")).replace(/[\/\0]/g, "").trim();
+  return base || fallback || "file";
+}
 
 function resolveManagedCallbackMediaDir() {
   const override = process.env.OPENCLAW_STATE_DIR?.trim();
@@ -27,12 +33,15 @@ function resolveManagedCallbackMediaDir() {
  * @param {string} params.mediaId - WeCom MediaId
  * @param {"image"|"voice"|"file"} params.type - media type hint
  * @param {object} [params.mediaRuntime] - OpenClaw media runtime (for saveMediaBuffer)
+ * @param {string} [params.importsDir] - Agent workspace imports directory on the host
  * @param {object} params.config  - OpenClaw config (for mediaMaxMb)
- * @returns {Promise<{ path: string, contentType: string }>}
+ * @returns {Promise<{ path: string, contentType: string, workspaceDir?: string }>}
  */
-export async function downloadCallbackMedia({ agent, mediaId, type, mediaRuntime, config }) {
+export async function downloadCallbackMedia({ agent, mediaId, type, mediaRuntime, importsDir, config }) {
   const token = await getAccessToken(agent);
-  const url = `${AGENT_API_ENDPOINTS.DOWNLOAD_MEDIA}?access_token=${encodeURIComponent(token)}&media_id=${encodeURIComponent(mediaId)}`;
+  const url = AGENT_API_ENDPOINTS.DOWNLOAD_MEDIA
+    + "?access_token=" + encodeURIComponent(token)
+    + "&media_id=" + encodeURIComponent(mediaId);
 
   const mediaMaxMb = config?.agents?.defaults?.mediaMaxMb ?? 5;
   const maxBytes = mediaMaxMb * 1024 * 1024;
@@ -47,7 +56,7 @@ export async function downloadCallbackMedia({ agent, mediaId, type, mediaRuntime
   }
 
   if (!response.ok) {
-    throw new Error(`WeCom media download failed: HTTP ${response.status} for mediaId=${mediaId}`);
+    throw new Error("WeCom media download failed: HTTP " + response.status + " for mediaId=" + mediaId);
   }
 
   const buffer = Buffer.from(await response.arrayBuffer());
@@ -55,30 +64,38 @@ export async function downloadCallbackMedia({ agent, mediaId, type, mediaRuntime
     response.headers.get("content-type") ||
     (type === "image" ? "image/jpeg" : "application/octet-stream");
 
-  // Try to extract the filename from Content-Disposition
   const disposition = response.headers.get("content-disposition") ?? "";
   const filenameMatch = disposition.match(/filename[*\s]*=\s*(?:UTF-8''|")?([^";]+)/i);
   const filename =
     filenameMatch?.[1]?.trim() ||
-    (type === "image" ? `${mediaId}.jpg` : type === "voice" ? `${mediaId}.amr` : mediaId);
+    (type === "image" ? mediaId + ".jpg" : type === "voice" ? mediaId + ".amr" : mediaId);
 
-  // Save via core media runtime when available
+  if (importsDir) {
+    if (buffer.length > maxBytes) {
+      throw new Error("WeCom media exceeds configured limit: " + buffer.length + " > " + maxBytes);
+    }
+    const safeFilename = sanitizeCallbackFilename(filename, type === "image" ? mediaId + ".jpg" : mediaId);
+    const stampedFilename = "wecom-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8) + "-" + safeFilename;
+    await mkdir(importsDir, { recursive: true, mode: 0o700 });
+    const targetPath = path.join(importsDir, stampedFilename);
+    await writeFile(targetPath, buffer);
+    logger.debug("[CB] Media saved to agent imports path: " + targetPath);
+    return { path: path.posix.join("imports", stampedFilename), contentType, workspaceDir: path.dirname(importsDir) };
+  }
+
   if (typeof mediaRuntime?.saveMediaBuffer === "function") {
     const saved = await mediaRuntime.saveMediaBuffer(buffer, contentType, "inbound", maxBytes, filename);
     return { path: saved.path, contentType: saved.contentType };
   }
 
-  // Fallback: keep callback media under the managed OpenClaw media root so
-  // stageSandboxMedia can safely copy it into the agent sandbox later.
-  const { mkdir, writeFile } = await import("node:fs/promises");
   const ext = path.extname(filename) || (type === "image" ? ".jpg" : ".bin");
   const mediaDir = resolveManagedCallbackMediaDir();
   const tempPath = path.join(
     mediaDir,
-    `wecom-cb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`,
+    "wecom-cb-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8) + ext,
   );
   await mkdir(mediaDir, { recursive: true, mode: 0o700 });
   await writeFile(tempPath, buffer);
-  logger.debug(`[CB] Media saved to managed path: ${tempPath}`);
+  logger.debug("[CB] Media saved to managed path: " + tempPath);
   return { path: tempPath, contentType };
 }

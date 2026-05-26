@@ -23,7 +23,7 @@ import {
   shouldTriggerGroupResponse,
   shouldUseDynamicAgent,
 } from "../dynamic-agent.js";
-import { ensureDynamicAgentListed } from "./workspace-template.js";
+import { ensureDynamicAgentListed, resolveAgentImportsDirLocal } from "./workspace-template.js";
 import { normalizeThinkingTags } from "../think-parser.js";
 import { MessageDeduplicator, splitTextByByteLimit } from "../utils.js";
 import { recordInboundMessage, recordOutboundActivity } from "./runtime-telemetry.js";
@@ -292,23 +292,6 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
     return;
   }
 
-  // --- Inbound media download ---
-  const mediaList = [];
-  if (mediaId && account.agentCredentials) {
-    try {
-      const downloaded = await downloadCallbackMedia({
-        agent: account.agentCredentials,
-        mediaId,
-        type: mediaType === "image" ? "image" : mediaType === "voice" ? "voice" : "file",
-        mediaRuntime: core.media ?? runtime?.media,
-        config,
-      });
-      mediaList.push(downloaded);
-    } catch (error) {
-      logger.error(`[CB:${account.accountId}] Inbound media download failed: ${error.message}`);
-    }
-  }
-
   const effectiveText = text;
 
   // --- Route resolution ---
@@ -344,6 +327,26 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
     await ensureDynamicAgentListed(dynamicAgentId, account.config.workspaceTemplate, baseAgentId);
     route.sessionKey = route.sessionKey.replace(`agent:${routeAgentId}:`, `agent:${dynamicAgentId}:`);
     route.agentId = dynamicAgentId;
+  }
+
+  const importsDir = resolveAgentImportsDirLocal(route.agentId, config);
+
+  // --- Inbound media download ---
+  const mediaList = [];
+  if (mediaId && account.agentCredentials) {
+    try {
+      const downloaded = await downloadCallbackMedia({
+        agent: account.agentCredentials,
+        mediaId,
+        type: mediaType === "image" ? "image" : mediaType === "voice" ? "voice" : "file",
+        mediaRuntime: core.media ?? runtime?.media,
+        importsDir,
+        config,
+      });
+      mediaList.push(downloaded);
+    } catch (error) {
+      logger.error(`[CB:${account.accountId}] Inbound media download failed: ${error.message}`);
+    }
   }
 
   // Build a body object that mirrors the WS frame.body structure expected by

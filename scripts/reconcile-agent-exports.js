@@ -36,6 +36,7 @@ function printHelp() {
 Reconciles WeCom dynamic-agent sandbox layout so every non-main agent uses:
   - OpenClaw core-managed rw /workspace from the agent workspace
   - dedicated /workspace/exports bind under the configured exports root
+  - dedicated /workspace/imports bind under the agent workspace imports directory
   - shared skills mounted read-only outside /workspace/skills
 
 The script also normalizes the sandbox defaults used for future dynamic agents.`);

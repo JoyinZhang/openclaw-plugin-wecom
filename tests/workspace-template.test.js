@@ -6,8 +6,10 @@ import { tmpdir } from "node:os";
 import {
   upsertAgentIdOnlyEntry,
   ensureAgentExportsSandboxBind,
+  ensureAgentImportsSandboxBind,
   reconcileAgentExportsSandboxBinds,
   resolveAgentExportsDirLocal,
+  resolveAgentImportsDirLocal,
   seedAgentWorkspace,
   clearTemplateMtimeCache,
   resolveAgentWorkspaceDirLocal,
@@ -206,8 +208,17 @@ describe("agent exports sandbox bind", () => {
 
     const exportsDir = join(exportsRoot, "wecom-dm-user1");
     assert.equal(changed, true);
+    const importsDir = join(stateDir, "workspace-wecom-dm-user1", "imports");
     assert.equal(existsSync(exportsDir), true);
     assert.deepEqual(cfg.agents.list[1].sandbox.docker.binds, [`${exportsDir}:/workspace/exports:rw`]);
+    const importsChanged = ensureAgentImportsSandboxBind(cfg, "wecom-dm-user1");
+    assert.equal(importsChanged, true);
+    assert.equal(resolveAgentImportsDirLocal("wecom-dm-user1", cfg), importsDir);
+    assert.equal(existsSync(importsDir), true);
+    assert.deepEqual(cfg.agents.list[1].sandbox.docker.binds, [
+      `${exportsDir}:/workspace/exports:rw`,
+      `${importsDir}:/workspace/imports:rw`,
+    ]);
     const exportsStat = statSync(exportsDir);
     assert.equal((exportsStat.mode & 0o777), 0o700);
     if (typeof process.getuid === "function") {
@@ -354,8 +365,10 @@ describe("agent exports sandbox bind", () => {
     assert.deepEqual(entry.sandbox.docker.binds, [
       "/data/shared:/data/shared:ro",
       `${exportsDir}:/workspace/exports:rw`,
+      `${workspaceDir}/imports:/workspace/imports:rw`,
     ]);
     assert.equal(existsSync(join(workspaceDir, "skills")), true);
+    assert.equal(existsSync(join(workspaceDir, "imports")), true);
   });
 
   it("reconciles every non-main agent and skips main", () => {
@@ -380,7 +393,11 @@ describe("agent exports sandbox bind", () => {
       const entry = cfg.agents.list.find((agent) => agent.id === agentId);
       const exportsDir = join(exportsRoot, agentId);
       assert.equal(existsSync(exportsDir), true);
-      assert.deepEqual(entry.sandbox.docker.binds, [`${exportsDir}:/workspace/exports:rw`]);
+      const importsDir = `/data/openclaw/workspaces/${agentId}/imports`;
+      assert.deepEqual(entry.sandbox.docker.binds, [
+        `${exportsDir}:/workspace/exports:rw`,
+        `${importsDir}:/workspace/imports:rw`,
+      ]);
     }
   });
 });

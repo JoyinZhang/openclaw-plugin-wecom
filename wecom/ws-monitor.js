@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, URL } from "node:url";
@@ -62,7 +62,7 @@ import {
   setWsClient,
   startMessageStateCleanup,
 } from "./ws-state.js";
-import { ensureDynamicAgentListed, resolveAgentExportsDirLocal } from "./workspace-template.js";
+import { ensureDynamicAgentListed, resolveAgentExportsDirLocal, resolveAgentImportsDirLocal } from "./workspace-template.js";
 import { listAccountIds, resolveAccount } from "./accounts.js";
 import { loadWelcomeMessagesFromFile } from "./welcome-messages-file.js";
 
@@ -933,7 +933,7 @@ async function downloadWeComMediaWithRetry({ wsClient, url, aesKey, type, timeou
   throw lastError;
 }
 
-async function downloadAndSaveMedia({ wsClient, urls, aesKeys, type, runtime, config }) {
+async function downloadAndSaveMedia({ wsClient, urls, aesKeys, type, runtime, config, importsDir }) {
   const core = resolveChannelCore(runtime);
   const timeoutMs = type === "image" ? IMAGE_DOWNLOAD_TIMEOUT_MS : FILE_DOWNLOAD_TIMEOUT_MS;
   const mediaMaxMb = config?.agents?.defaults?.mediaMaxMb ?? DEFAULT_MEDIA_MAX_MB;
@@ -965,8 +965,23 @@ async function downloadAndSaveMedia({ wsClient, urls, aesKeys, type, runtime, co
         contentType = fetched.contentType ?? contentType;
       }
 
-      const saved = await core.media.saveMediaBuffer(buffer, contentType, "inbound", maxBytes, filename);
-      mediaList.push({ path: saved.path, contentType: saved.contentType });
+      if (importsDir) {
+        if (buffer.length > maxBytes) {
+          throw new Error("WeCom media exceeds configured limit: " + buffer.length + " > " + maxBytes);
+        }
+        const fallbackName = type === "image" ? "image.jpg" : "file";
+        const safeFilename = path.basename(String(filename || fallbackName)).replace(/[\\/\0]/g, "").trim() || fallbackName;
+        const stampedFilename = "wecom-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8) + "-" + safeFilename;
+        await writeFile(path.join(importsDir, stampedFilename), buffer);
+        mediaList.push({
+          path: path.posix.join("imports", stampedFilename),
+          contentType,
+          workspaceDir: path.dirname(importsDir),
+        });
+      } else {
+        const saved = await core.media.saveMediaBuffer(buffer, contentType, "inbound", maxBytes, filename);
+        mediaList.push({ path: saved.path, contentType: saved.contentType });
+      }
     } catch (error) {
       logger.error(`[WS] Failed to download ${type}: ${error.message}`);
       failures.push({ url, type, error: error?.message || String(error) });
@@ -1202,6 +1217,11 @@ function buildInboundContext({
   if (mediaList.length > 0) {
     context.MediaPaths = mediaList.map((entry) => entry.path);
     context.MediaTypes = mediaList.map((entry) => entry.contentType).filter(Boolean);
+    const mediaWorkspaceDir = mediaList.find((entry) => entry.workspaceDir)?.workspaceDir;
+    if (mediaWorkspaceDir) {
+      context.MediaWorkspaceDir = mediaWorkspaceDir;
+      context.MediaStaged = true;
+    }
 
     if (!text) {
       const imageCount = mediaList.filter((entry) => entry.contentType?.startsWith("image/")).length;
@@ -1455,6 +1475,40 @@ async function processWsMessage({
     return;
   }
 
+
+  const peerKind = isGroupChat ? "group" : "dm";
+  const peerId = isGroupChat ? chatId : senderId;
+  const dynamicConfig = getDynamicAgentConfig(account.config);
+  const dynamicAgentId =
+    dynamicConfig.enabled &&
+    shouldUseDynamicAgent({ chatType: peerKind, config: account.config, senderIsAdmin })
+      ? generateAgentId(peerKind, peerId, account.accountId)
+      : null;
+
+  const route = core.routing.resolveAgentRoute({
+    cfg: config,
+    channel: CHANNEL_ID,
+    accountId: account.accountId,
+    peer: { kind: peerKind, id: peerId },
+  });
+
+  const hasExplicitBinding =
+    Array.isArray(config?.bindings) &&
+    config.bindings.some(
+      (binding) => binding.match?.channel === CHANNEL_ID && binding.match?.accountId === account.accountId,
+    );
+
+  if (dynamicAgentId && !hasExplicitBinding) {
+    const routeAgentId = route.agentId;
+    const baseAgentId = account.config.agentId || routeAgentId;
+    await ensureDynamicAgentListed(dynamicAgentId, account.config.workspaceTemplate, baseAgentId);
+    route.sessionKey = route.sessionKey.replace("agent:" + routeAgentId + ":", "agent:" + dynamicAgentId + ":");
+    route.agentId = dynamicAgentId;
+  }
+
+  const importsDir = resolveAgentImportsDirLocal(route.agentId, config);
+  await mkdir(importsDir, { recursive: true, mode: 0o700 });
+
   const [imageDownload, fileDownload] = await Promise.all([
     downloadAndSaveMedia({
       wsClient,
@@ -1463,6 +1517,7 @@ async function processWsMessage({
       type: "image",
       runtime,
       config,
+      importsDir,
     }),
     downloadAndSaveMedia({
       wsClient,
@@ -1471,6 +1526,7 @@ async function processWsMessage({
       type: "file",
       runtime,
       config,
+      importsDir,
     }),
   ]);
   const imageMediaList = imageDownload.mediaList;
@@ -1898,40 +1954,6 @@ async function processWsMessage({
   lastStreamSentAt = Date.now();
   scheduleKeepalive();
   scheduleRotation();
-
-  const peerKind = isGroupChat ? "group" : "dm";
-  const peerId = isGroupChat ? chatId : senderId;
-  const dynamicConfig = getDynamicAgentConfig(account.config);
-  const dynamicAgentId =
-    dynamicConfig.enabled &&
-    shouldUseDynamicAgent({ chatType: peerKind, config: account.config, senderIsAdmin })
-      ? generateAgentId(peerKind, peerId, account.accountId)
-      : null;
-
-  const route = core.routing.resolveAgentRoute({
-    cfg: config,
-    channel: CHANNEL_ID,
-    accountId: account.accountId,
-    peer: { kind: peerKind, id: peerId },
-  });
-
-  const hasExplicitBinding =
-    Array.isArray(config?.bindings) &&
-    config.bindings.some(
-      (binding) => binding.match?.channel === CHANNEL_ID && binding.match?.accountId === account.accountId,
-    );
-
-  if (dynamicAgentId && !hasExplicitBinding) {
-    const routeAgentId = route.agentId;
-    // Use the account's configured agentId as the base for property inheritance
-    // (model, subagents, tools). route.agentId may resolve to "main" when
-    // there is no explicit binding, but the account's agentId points to the
-    // actual parent agent whose properties the dynamic agent should inherit.
-    const baseAgentId = account.config.agentId || routeAgentId;
-    await ensureDynamicAgentListed(dynamicAgentId, account.config.workspaceTemplate, baseAgentId);
-    route.sessionKey = route.sessionKey.replace(`agent:${routeAgentId}:`, `agent:${dynamicAgentId}:`);
-    route.agentId = dynamicAgentId;
-  }
 
   const { ctxPayload, storePath } = buildInboundContext({
     runtime,

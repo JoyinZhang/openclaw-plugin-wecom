@@ -78,11 +78,15 @@ describe("plugin register agent exports reconcile", () => {
     plugin.register(api);
 
     const exportsDir = join(exportsRoot, "wecom-dm-startup");
+    const importsDir = "/data/openclaw/workspaces/wecom-dm-startup/imports";
     const expectedBind = exportsDir + ":/workspace/exports:rw";
+    const expectedImportsBind = importsDir + ":/workspace/imports:rw";
     assert.equal(existsSync(exportsDir), true);
+    assert.equal(existsSync(importsDir), true);
     assert.equal((statSync(exportsDir).mode & 0o777), 0o700);
-    assert.deepEqual(config.agents.list[1].sandbox.docker.binds, [expectedBind]);
+    assert.equal((statSync(importsDir).mode & 0o777), 0o700);
+    assert.deepEqual(config.agents.list[1].sandbox.docker.binds, [expectedBind, expectedImportsBind]);
     assert.equal(writes.length, 1);
-    assert.deepEqual(writes[0].agents.list[1].sandbox.docker.binds, [expectedBind]);
+    assert.deepEqual(writes[0].agents.list[1].sandbox.docker.binds, [expectedBind, expectedImportsBind]);
   });
 });

@@ -57,6 +57,7 @@ const DEFAULT_SANDBOX_GID = 1000;
 const AGENT_WORKSPACE_CONTAINER_PATH = "/workspace";
 const AGENT_SKILLS_CONTAINER_PATH = "/workspace/skills";
 const AGENT_EXPORTS_CONTAINER_PATH = "/workspace/exports";
+const AGENT_IMPORTS_CONTAINER_PATH = "/workspace/imports";
 
 function parseOwnershipId(value, fallback) {
   const parsed = Number.parseInt(String(value ?? "").trim(), 10);
@@ -179,6 +180,10 @@ function isWorkspaceRootBind(bind) {
 
 function isWorkspaceExportsBind(bind) {
   return bindTargetsContainerPath(bind, AGENT_EXPORTS_CONTAINER_PATH);
+}
+
+function isWorkspaceImportsBind(bind) {
+  return bindTargetsContainerPath(bind, AGENT_IMPORTS_CONTAINER_PATH);
 }
 
 function isAgentSkillsBind(bind) {
@@ -384,6 +389,51 @@ export function ensureAgentExportsSandboxBind(cfg, agentId) {
   return true;
 }
 
+
+export function resolveAgentImportsDirLocal(agentId, config = {}) {
+  const normalizedId = String(agentId || "").trim().toLowerCase();
+  return join(resolveAgentWorkspaceDirLocal(normalizedId || "main", config), "imports");
+}
+
+export function ensureAgentImportsSandboxBind(cfg, agentId) {
+  const normalizedId = String(agentId || "").trim().toLowerCase();
+  if (!normalizedId || normalizedId === "main") {
+    return false;
+  }
+
+  if (!cfg.agents || typeof cfg.agents !== "object") {
+    cfg.agents = {};
+  }
+  const list = Array.isArray(cfg.agents.list) ? cfg.agents.list : [];
+  const entry = list.find((agent) => agent?.id && String(agent.id).trim().toLowerCase() === normalizedId);
+  if (!entry) {
+    return false;
+  }
+
+  const importsDir = resolveAgentImportsDirLocal(normalizedId, cfg);
+  ensureSandboxOwnedTree(importsDir, cfg, 0o700);
+
+  const desiredBind = importsDir + ":" + AGENT_IMPORTS_CONTAINER_PATH + ":rw";
+  const existingBinds = Array.isArray(entry.sandbox?.docker?.binds) ? entry.sandbox.docker.binds : [];
+  const nextBinds = existingBinds.filter((bind) => !isWorkspaceImportsBind(bind));
+  nextBinds.push(desiredBind);
+
+  const unchanged =
+    existingBinds.length === nextBinds.length && existingBinds.every((bind, index) => bind === nextBinds[index]);
+  if (unchanged) {
+    return false;
+  }
+
+  entry.sandbox = {
+    ...(entry.sandbox || {}),
+    docker: {
+      ...(entry.sandbox?.docker || {}),
+      binds: nextBinds,
+    },
+  };
+  return true;
+}
+
 export function reconcileAgentExportsSandboxBinds(cfg) {
   const defaultsChanged = ensureSharedSkillsSandboxDefaults(cfg);
   const list = Array.isArray(cfg?.agents?.list) ? cfg.agents.list : [];
@@ -396,7 +446,8 @@ export function reconcileAgentExportsSandboxBinds(cfg) {
     const workspaceChanged = ensureAgentWorkspaceSandboxBind(cfg, agentId);
     const skillsChanged = ensureAgentSkillsSandboxBind(cfg, agentId);
     const exportsChanged = ensureAgentExportsSandboxBind(cfg, agentId);
-    if (workspaceChanged || skillsChanged || exportsChanged) {
+    const importsChanged = ensureAgentImportsSandboxBind(cfg, agentId);
+    if (workspaceChanged || skillsChanged || exportsChanged || importsChanged) {
       updatedAgentIds.push(agentId);
     }
   }
@@ -792,8 +843,9 @@ export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId
       const agentEntryChanged = upsertAgentIdOnlyEntry(openclawConfig, normalizedId, baseAgentId);
       const workspaceBindChanged = ensureAgentWorkspaceSandboxBind(openclawConfig, normalizedId);
       const exportsBindChanged = ensureAgentExportsSandboxBind(openclawConfig, normalizedId);
+      const importsBindChanged = ensureAgentImportsSandboxBind(openclawConfig, normalizedId);
       const skillsBindChanged = ensureAgentSkillsSandboxBind(openclawConfig, normalizedId);
-      const changed = defaultsChanged || agentEntryChanged || workspaceBindChanged || exportsBindChanged || skillsBindChanged;
+      const changed = defaultsChanged || agentEntryChanged || workspaceBindChanged || exportsBindChanged || importsBindChanged || skillsBindChanged;
       if (defaultsChanged) {
         logger.info("WeCom: sandbox defaults reconciled for dynamic agent isolation", { agentId: normalizedId });
       }
@@ -805,6 +857,9 @@ export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId
       }
       if (exportsBindChanged) {
         logger.info("WeCom: dynamic agent exports bind reconciled", { agentId: normalizedId });
+      }
+      if (importsBindChanged) {
+        logger.info("WeCom: dynamic agent imports bind reconciled", { agentId: normalizedId });
       }
       if (skillsBindChanged) {
         logger.info("WeCom: dynamic agent skills config reconciled", { agentId: normalizedId });
