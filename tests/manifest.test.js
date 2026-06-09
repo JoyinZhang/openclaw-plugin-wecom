@@ -13,6 +13,6 @@ describe("openclaw plugin manifest", () => {
   });
 
   it("declares agent tool contracts for registered tools", () => {
-    assert.deepEqual(new Set(manifest.contracts?.tools), new Set(["wecom_mcp", "stage_browser_media", "image_studio"]));
+    assert.deepEqual(new Set(manifest.contracts?.tools), new Set(["wecom_mcp", "stage_browser_media", "image_studio", "schedule_job"]));
   });
 });

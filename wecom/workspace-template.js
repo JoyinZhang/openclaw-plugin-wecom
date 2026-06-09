@@ -58,6 +58,7 @@ const AGENT_WORKSPACE_CONTAINER_PATH = "/workspace";
 const AGENT_SKILLS_CONTAINER_PATH = "/workspace/skills";
 const AGENT_EXPORTS_CONTAINER_PATH = "/workspace/exports";
 const AGENT_IMPORTS_CONTAINER_PATH = "/workspace/imports";
+const WECOM_MCP_TOOL_NAME = "wecom_mcp";
 
 function parseOwnershipId(value, fallback) {
   const parsed = Number.parseInt(String(value ?? "").trim(), 10);
@@ -260,6 +261,55 @@ function ensureSharedSkillsSandboxDefaults(cfg) {
   return changed;
 }
 
+export function ensureWeComMcpToolAllowlist(cfg, agentId) {
+  const normalizedId = String(agentId || "").trim().toLowerCase();
+  if (!normalizedId || normalizedId === "main" || !normalizedId.startsWith("wecom-")) {
+    return false;
+  }
+
+  if (!cfg.agents || typeof cfg.agents !== "object") {
+    cfg.agents = {};
+  }
+  const list = Array.isArray(cfg.agents.list) ? cfg.agents.list : [];
+  const entry = list.find((agent) => agent?.id && String(agent.id).trim().toLowerCase() === normalizedId);
+  if (!entry) {
+    return false;
+  }
+
+  let changed = false;
+  if (!entry.tools || typeof entry.tools !== "object" || Array.isArray(entry.tools)) {
+    entry.tools = {};
+    changed = true;
+  }
+  if (!Array.isArray(entry.tools.alsoAllow)) {
+    entry.tools.alsoAllow = [];
+    changed = true;
+  }
+  if (!entry.tools.alsoAllow.includes(WECOM_MCP_TOOL_NAME)) {
+    entry.tools.alsoAllow.push(WECOM_MCP_TOOL_NAME);
+    changed = true;
+  }
+
+  if (!entry.tools.sandbox || typeof entry.tools.sandbox !== "object" || Array.isArray(entry.tools.sandbox)) {
+    entry.tools.sandbox = {};
+    changed = true;
+  }
+  if (!entry.tools.sandbox.tools || typeof entry.tools.sandbox.tools !== "object" || Array.isArray(entry.tools.sandbox.tools)) {
+    entry.tools.sandbox.tools = {};
+    changed = true;
+  }
+  if (!Array.isArray(entry.tools.sandbox.tools.alsoAllow)) {
+    entry.tools.sandbox.tools.alsoAllow = [];
+    changed = true;
+  }
+  if (!entry.tools.sandbox.tools.alsoAllow.includes(WECOM_MCP_TOOL_NAME)) {
+    entry.tools.sandbox.tools.alsoAllow.push(WECOM_MCP_TOOL_NAME);
+    changed = true;
+  }
+
+  return changed;
+}
+
 export function ensureAgentWorkspaceSandboxBind(cfg, agentId) {
   const normalizedId = String(agentId || "").trim().toLowerCase();
   if (!normalizedId || normalizedId === "main") {
@@ -443,11 +493,12 @@ export function reconcileAgentExportsSandboxBinds(cfg) {
     if (!agentId || agentId === "main") {
       continue;
     }
+    const toolAllowlistChanged = ensureWeComMcpToolAllowlist(cfg, agentId);
     const workspaceChanged = ensureAgentWorkspaceSandboxBind(cfg, agentId);
     const skillsChanged = ensureAgentSkillsSandboxBind(cfg, agentId);
     const exportsChanged = ensureAgentExportsSandboxBind(cfg, agentId);
     const importsChanged = ensureAgentImportsSandboxBind(cfg, agentId);
-    if (workspaceChanged || skillsChanged || exportsChanged || importsChanged) {
+    if (toolAllowlistChanged || workspaceChanged || skillsChanged || exportsChanged || importsChanged) {
       updatedAgentIds.push(agentId);
     }
   }
@@ -841,16 +892,20 @@ export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId
       // Upsert into in-memory config so the running gateway sees it immediately.
       const defaultsChanged = ensureSharedSkillsSandboxDefaults(openclawConfig);
       const agentEntryChanged = upsertAgentIdOnlyEntry(openclawConfig, normalizedId, baseAgentId);
+      const toolAllowlistChanged = ensureWeComMcpToolAllowlist(openclawConfig, normalizedId);
       const workspaceBindChanged = ensureAgentWorkspaceSandboxBind(openclawConfig, normalizedId);
       const exportsBindChanged = ensureAgentExportsSandboxBind(openclawConfig, normalizedId);
       const importsBindChanged = ensureAgentImportsSandboxBind(openclawConfig, normalizedId);
       const skillsBindChanged = ensureAgentSkillsSandboxBind(openclawConfig, normalizedId);
-      const changed = defaultsChanged || agentEntryChanged || workspaceBindChanged || exportsBindChanged || importsBindChanged || skillsBindChanged;
+      const changed = defaultsChanged || agentEntryChanged || toolAllowlistChanged || workspaceBindChanged || exportsBindChanged || importsBindChanged || skillsBindChanged;
       if (defaultsChanged) {
         logger.info("WeCom: sandbox defaults reconciled for dynamic agent isolation", { agentId: normalizedId });
       }
       if (agentEntryChanged) {
         logger.info("WeCom: dynamic agent added to in-memory agents.list", { agentId: normalizedId });
+      }
+      if (toolAllowlistChanged) {
+        logger.info("WeCom: dynamic agent tool allowlist reconciled", { agentId: normalizedId });
       }
       if (workspaceBindChanged) {
         logger.info("WeCom: dynamic agent workspace config reconciled", { agentId: normalizedId });

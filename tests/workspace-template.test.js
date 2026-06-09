@@ -7,6 +7,7 @@ import {
   upsertAgentIdOnlyEntry,
   ensureAgentExportsSandboxBind,
   ensureAgentImportsSandboxBind,
+  ensureWeComMcpToolAllowlist,
   reconcileAgentExportsSandboxBinds,
   resolveAgentExportsDirLocal,
   resolveAgentImportsDirLocal,
@@ -151,6 +152,52 @@ describe("upsertAgentIdOnlyEntry", () => {
     assert.equal(entry.model, "claude-haiku-4-20250506");
     assert.deepEqual(entry.subagents, { allow: [] });
     assert.deepEqual(entry.tools, { deny: ["dangerous"] });
+  });
+});
+
+describe("wecom mcp agent tool allowlist", () => {
+  it("adds wecom_mcp to host and sandbox allowlists for wecom dynamic agents", () => {
+    const cfg = {
+      agents: {
+        list: [
+          { id: "main", tools: { alsoAllow: [] } },
+          {
+            id: "wecom-dm-user1",
+            tools: {
+              allow: ["web-search"],
+              sandbox: { tools: { allow: ["read"] } },
+            },
+          },
+        ],
+      },
+    };
+
+    const changed = ensureWeComMcpToolAllowlist(cfg, "wecom-dm-user1");
+
+    assert.equal(changed, true);
+    const entry = cfg.agents.list[1];
+    assert.deepEqual(entry.tools.allow, ["web-search"]);
+    assert.deepEqual(entry.tools.alsoAllow, ["wecom_mcp"]);
+    assert.deepEqual(entry.tools.sandbox.tools.allow, ["read"]);
+    assert.deepEqual(entry.tools.sandbox.tools.alsoAllow, ["wecom_mcp"]);
+  });
+
+  it("skips main and non-wecom agents", () => {
+    const cfg = {
+      agents: {
+        list: [
+          { id: "main", tools: {} },
+          { id: "worker", tools: {} },
+        ],
+      },
+    };
+
+    assert.equal(ensureWeComMcpToolAllowlist(cfg, "main"), false);
+    assert.equal(ensureWeComMcpToolAllowlist(cfg, "worker"), false);
+    assert.deepEqual(cfg.agents.list, [
+      { id: "main", tools: {} },
+      { id: "worker", tools: {} },
+    ]);
   });
 });
 

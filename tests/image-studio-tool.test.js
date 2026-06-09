@@ -61,7 +61,7 @@ describe("image_studio tool", () => {
 
     plugin.register(api);
 
-    assert.deepEqual(registeredNames, ["wecom_mcp", "stage_browser_media", "image_studio"]);
+    assert.deepEqual(registeredNames, ["wecom_mcp", "stage_browser_media", "schedule_job", "image_studio"]);
   });
 
   it("builds a generate request using provider config from openclaw.json", async () => {

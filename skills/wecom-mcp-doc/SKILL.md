@@ -38,6 +38,7 @@ allowed-tools: Bash, Read, Write
 
 - **禁止** `echo` / `cat` API Key 到 stdout
 - **禁止**将 API Key 赋给 shell 变量后再引用
+- **禁止**在请求 URL 中写 `apikey=***`、`apikey=xxx`、`apikey=<redacted>` 等占位符；这些占位符会被企微接口当作真实 key 并返回 `Invalid apikey`
 - 脚本调用必须让脚本自己读取 `/workspace/.wecom-mcp.env`，不要把 API Key 作为命令行参数传入
 - 手写 curl 时必须从配置文件内联读取：`$(grep -E '^WECOM_MCP_APIKEY=' /workspace/.wecom-mcp.env 2>/dev/null | cut -d= -f2-)`
 - 配置文件 `/workspace/.wecom-mcp.env` 权限必须是 600
@@ -147,7 +148,7 @@ echo "API_KEY_VALID"
 |---|---|
 | `API_KEY_MISSING` | 引导用户按照企业微信官方文档获取 API Key：https://open.work.weixin.qq.com/help2/pc/cat?doc_id=21672 「3.3 方式3：智能机器人应用内授权」章节。拿到 key 后写入 `/workspace/.wecom-mcp.env` |
 | `API_KEY_FILE_PERMISSIONS` | 执行 `chmod 600 /workspace/.wecom-mcp.env` 后重试 |
-| `API_KEY_INVALID` | Key 存在但已失效（过期或被吊销），告知用户去企微管理后台检查 key 有效期、重新生成 |
+| `API_KEY_INVALID` | 先检查脚本是否错误使用了 `apikey=***`/`apikey=xxx` 占位符或截断 key；确认使用 `/workspace/.wecom-mcp.env` 中真实 key 后仍失败，才告知用户重新生成 |
 | `API_KEY_VALID` | 继续执行任务 |
 
 ### 用户配置 API Key 的方式

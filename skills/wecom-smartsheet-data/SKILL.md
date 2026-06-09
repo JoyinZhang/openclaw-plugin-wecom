@@ -5,7 +5,11 @@ description: 企业微信智能表格数据（记录）管理技能。提供智�
 
 # 企业微信智能表格数据管理
 
-> `wecom_mcp` 是一个 MCP tool，所有操作通过调用该 tool 完成。
+> `wecom_mcp` 是 OpenClaw 提供的工具，不是 shell 命令。所有操作必须直接调用名为 `wecom_mcp` 的 tool，不能使用 `exec`、`sh`、`bash`、`wecom_mcp call ...` 命令行。
+>
+> 工具参数格式：
+> - 列出 doc 能力：调用 `wecom_mcp` tool，参数 `{ "action": "list", "category": "doc" }`
+> - 调用 doc 方法：调用 `wecom_mcp` tool，参数 `{ "action": "call", "category": "doc", "method": "create_doc", "args": { "doc_type": 10, "doc_name": "任务跟踪表" } }`
 
 > ⚠️ **前置条件**：首次调用 `wecom_mcp` 前，必须按 `wecom-preflight` 技能执行前置条件检查，确保工具已加入白名单。
 
@@ -15,6 +19,13 @@ description: 企业微信智能表格数据（记录）管理技能。提供智�
 > - 若 `wecom_mcp` 返回 `errcode: 846609` 或 `unsupported mcp biz type`，表示当前 bot 未开通该 category，不是路径、白名单或 sandbox 问题；立即停止继续 `read`、`list`、`find`、memory fallback 探索，直接告知用户对应 category 未开通。
 
 管理智能表格中的记录（行数据）。所有接口支持通过 `docid` 或 `url` 二选一定位文档。
+
+## 写入硬约束（违反即失败）
+
+- USER/成员字段只能写 `[{"user_id":"成员ID"}]`，字段名必须是 `user_id`。**禁止**使用 `userid`、`userId`、`id`、姓名或昵称。
+- DATE_TIME/日期时间字段只能写 ISO 字符串，如 `"2026-05-10"` 或 `"2026-05-10 14:30:00"`。**禁止**写成 `[{"type":"text","text":"2026年5月10日"}]`。
+- 如果接口返回 `"人员": [{}]`、`"人员": null` 或 DATE_TIME 字段未出现在 `get_records` 结果里，先检查是否用了错误字段名/错误值格式；不要直接判断 userid 无效。
+- 已验证示例：`{"人员":[{"user_id":"00252"}],"时间":"2026-05-10"}` 可以成功写入。
 
 ## CLI 调用方式
 

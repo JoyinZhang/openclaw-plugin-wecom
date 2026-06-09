@@ -8,6 +8,7 @@ import {
 import { createWeComMcpTool } from "./wecom/mcp-tool.js";
 import { createImageStudioTool } from "./wecom/image-studio-tool.js";
 import { createStageBrowserMediaTool } from "./wecom/browser-media-tool.js";
+import { createScheduleJobTool } from "./wecom/scheduler-tool.js";
 import { resolveQwenImageToolsConfig, wecomPluginConfigSchema } from "./wecom/plugin-config.js";
 import { getSessionChatInfo, setOpenclawConfig, setRuntime } from "./wecom/state.js";
 import { buildReplyMediaGuidance } from "./wecom/ws-monitor.js";
@@ -82,7 +83,10 @@ const plugin = {
     setRuntime(api.runtime);
     setOpenclawConfig(api.config);
     reconcileAgentSandboxConfigOnRegister(api);
-    api.registerChannel({ plugin: wecomChannelPlugin });
+    // Expose the WeCom MCP bridge through the channel-agent tool path as well.
+    // The generic plugin-tool resolver may run on a different surface from channel plugins;
+    // channel tools are included directly in PI agent tool construction.
+    wecomChannelPlugin.agentTools = () => [createWeComMcpTool()];
     api.registerTool((ctx = {}) => {
       const messageChannel = ctx.messageChannel ?? ctx.channelId;
       const requesterUserId =
@@ -96,6 +100,7 @@ const plugin = {
       });
     }, { name: "wecom_mcp" });
     api.registerTool(createStageBrowserMediaTool(), { name: "stage_browser_media" });
+    api.registerTool(createScheduleJobTool(), { name: "schedule_job" });
 
     const qwenImageToolsConfig = resolveQwenImageToolsConfig(api.pluginConfig);
     if (qwenImageToolsConfig.enabled) {
@@ -104,6 +109,8 @@ const plugin = {
         `[image_studio] Registered with provider "${qwenImageToolsConfig.provider}" using qwen(generate=${qwenImageToolsConfig.models.qwen.generate}, edit=${qwenImageToolsConfig.models.qwen.edit}) wan(generate=${qwenImageToolsConfig.models.wan.generate}, edit=${qwenImageToolsConfig.models.wan.edit})`,
       );
     }
+
+    api.registerChannel({ plugin: wecomChannelPlugin });
 
     // Register HTTP callback endpoints for all accounts that have callback config
     for (const accountId of listAccountIds(api.config)) {

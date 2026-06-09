@@ -304,7 +304,8 @@
     "tools": [
       "wecom_mcp",
       "stage_browser_media",
-      "image_studio"
+      "image_studio",
+      "schedule_job"
     ]
   }
 }
