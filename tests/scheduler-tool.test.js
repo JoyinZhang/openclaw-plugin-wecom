@@ -88,6 +88,31 @@ describe("schedule_job tool", () => {
     assert.deepEqual(registeredNames, ["wecom_mcp", "stage_browser_media", "schedule_job"]);
   });
 
+  it("uses only the contextual plugin WeCom MCP tool", () => {
+    let wecomMcpFactory;
+    let registeredChannel;
+    const api = createTestPluginApi({
+      config,
+      registerTool(tool, opts) {
+        if (opts?.name === "wecom_mcp") {
+          wecomMcpFactory = tool;
+        }
+      },
+      registerChannel(registration) {
+        registeredChannel = registration?.plugin ?? registration;
+      },
+    });
+
+    plugin.register(api);
+
+    assert.equal(typeof wecomMcpFactory, "function");
+    assert.equal(registeredChannel?.agentTools, undefined);
+    assert.equal(
+      wecomMcpFactory({ messageChannel: "wecom", agentId: "wecom-dm-00252" })?.name,
+      "wecom_mcp",
+    );
+  });
+
   it("adds scheduler guidance only to WeCom prompts", () => {
     // 保存插件注册的提示词 Hook，直接验证 Agent 实际接收的系统上下文。
     let promptHook;

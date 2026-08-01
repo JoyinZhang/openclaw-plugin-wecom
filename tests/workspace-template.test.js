@@ -207,6 +207,45 @@ describe("wecom mcp agent tool allowlist", () => {
     assert.deepEqual(entry.tools.alsoAllow, ["wecom_mcp", "schedule_job"]);
     assert.deepEqual(entry.tools.sandbox.tools.allow, ["read"]);
     assert.deepEqual(entry.tools.sandbox.tools.alsoAllow, ["wecom_mcp", "schedule_job"]);
+    assert.deepEqual(entry.tools.sandbox.tools.deny, []);
+  });
+
+  it("preserves inherited global sandbox deny rules", () => {
+    const cfg = {
+      tools: {
+        sandbox: { tools: { deny: ["exec"] } },
+      },
+      agents: {
+        list: [
+          { id: "wecom-dm-user2", tools: { sandbox: { tools: {} } } },
+        ],
+      },
+    };
+
+    const changed = ensureWeComMcpToolAllowlist(cfg, "wecom-dm-user2");
+
+    assert.equal(changed, true);
+    const sandboxTools = cfg.agents.list[0].tools.sandbox.tools;
+    assert.equal(sandboxTools.deny, undefined);
+    assert.deepEqual(cfg.tools.sandbox.tools.deny, ["exec"]);
+  });
+
+  it("preserves explicit agent sandbox deny rules", () => {
+    const cfg = {
+      agents: {
+        list: [
+          {
+            id: "wecom-dm-user3",
+            tools: { sandbox: { tools: { deny: ["exec"] } } },
+          },
+        ],
+      },
+    };
+
+    const changed = ensureWeComMcpToolAllowlist(cfg, "wecom-dm-user3");
+
+    assert.equal(changed, true);
+    assert.deepEqual(cfg.agents.list[0].tools.sandbox.tools.deny, ["exec"]);
   });
 
   it("skips main and non-wecom agents", () => {

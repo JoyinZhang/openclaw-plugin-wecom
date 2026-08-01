@@ -30,10 +30,6 @@ const plugin = {
     setRuntime(api.runtime);
     setOpenclawConfig(api.config);
     initializeEnsuredDynamicAgentIds(api.config);
-    // Expose the WeCom MCP bridge through the channel-agent tool path as well.
-    // The generic plugin-tool resolver may run on a different surface from channel plugins;
-    // channel tools are included directly in PI agent tool construction.
-    wecomChannelPlugin.agentTools = () => [createWeComMcpTool()];
     api.registerTool((ctx = {}) => {
       const messageChannel = ctx.messageChannel ?? ctx.channelId;
       const requesterUserId =

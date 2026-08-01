@@ -315,6 +315,14 @@ export function ensureWeComMcpToolAllowlist(cfg, agentId) {
     entry.tools.sandbox.tools.alsoAllow = [];
     changed = true;
   }
+  // 仅在无显式全局/Agent deny 时覆盖内置频道 deny；严格 allowlist 仍限制工具面。
+  if (
+    !Array.isArray(entry.tools.sandbox.tools.deny) &&
+    !Array.isArray(cfg?.tools?.sandbox?.tools?.deny)
+  ) {
+    entry.tools.sandbox.tools.deny = [];
+    changed = true;
+  }
   // 同步 sandbox 工具策略，确保 Agent 在隔离容器中仍能调用共享工具。
   for (const toolName of WECOM_AGENT_TOOL_NAMES) {
     if (!entry.tools.sandbox.tools.alsoAllow.includes(toolName)) {
