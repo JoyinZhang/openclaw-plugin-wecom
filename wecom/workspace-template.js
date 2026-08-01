@@ -65,7 +65,14 @@ function parseOwnershipId(value, fallback) {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-function resolveSandboxOwner(config = {}) {
+/**
+ * 解析 Sandbox 运行用户的 UID/GID。
+ * 依赖企微频道配置或环境变量；创建单个任务脚本时用于设置精确属主。
+ *
+ * @param {object} config OpenClaw 完整配置。
+ * @returns {{uid: number, gid: number}} Sandbox 文件属主。
+ */
+export function resolveSandboxOwner(config = {}) {
   const channelConfig = config?.channels?.wecom;
   const uid = parseOwnershipId(
     channelConfig?.sandboxUid ??

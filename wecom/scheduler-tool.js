@@ -1,13 +1,4 @@
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { createJob, listJobs } from "./scheduler-store.js";
-import { installManagedSchedulerCron } from "./scheduler-cron.js";
-import { runSchedulerTick } from "./scheduler-tick.js";
-import { runSchedulerSandboxJob } from "./sandbox-job-runner.js";
-import { wecomChannelPlugin } from "./channel-plugin.js";
-
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_REPO_DIR = path.resolve(MODULE_DIR, "..");
+import { createJob, deleteJob, getJob, listJobs, setJobEnabled } from "./scheduler-store.js";
 
 function textResult(text, details) {
   return {
@@ -24,57 +15,8 @@ function normalizeString(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function normalizeAgentList(config, agentId) {
-  const normalized = normalizeString(agentId).toLowerCase();
-  if (!normalized) {
-    return config;
-  }
-
-  const agentList = Array.isArray(config?.agents?.list) ? config.agents.list : [];
-  const agent = agentList.find((entry) => normalizeString(entry?.id).toLowerCase() === normalized);
-  if (!agent) {
-    throw new Error(`unknown agent: ${agentId}`);
-  }
-
-  return {
-    ...config,
-    agents: {
-      ...(config?.agents ?? {}),
-      list: [agent],
-    },
-  };
-}
-
-function resolveInstallCronInput(input = {}) {
-  return {
-    schedule: normalizeString(input.tickSchedule) || normalizeString(input.schedule),
-    repoDir: normalizeString(input.repoDir) || DEFAULT_REPO_DIR,
-    nodeBin: normalizeString(input.nodeBin) || process.execPath || "/usr/bin/node",
-    configPath: normalizeString(input.configPath),
-    logPath: normalizeString(input.logPath),
-  };
-}
-
-function createDefaultRunDueTick(ctx) {
-  return async (input = {}) => {
-    const agentId = normalizeString(input.agentId) || normalizeString(ctx.agentId);
-    const config = agentId ? normalizeAgentList(ctx.config, agentId) : ctx.config;
-    return runSchedulerTick({
-      config,
-      runJob: ({ job, paths, config: tickConfig }) =>
-        runSchedulerSandboxJob({ config: tickConfig, job, paths }),
-      sendText: wecomChannelPlugin.outbound.sendText,
-      sendMedia: wecomChannelPlugin.outbound.sendMedia,
-    });
-  };
-}
-
-export function createScheduleJobTool(deps = {}) {
-  const installCron = deps.installCron ?? (async (input) => installManagedSchedulerCron(input));
-
+export function createScheduleJobTool() {
   return (ctx = {}) => {
-    const runDueTick = deps.runDueTick ?? createDefaultRunDueTick(ctx);
-
     return {
       name: "schedule_job",
       label: "Schedule Sandbox Job",
@@ -87,7 +29,7 @@ export function createScheduleJobTool(deps = {}) {
         properties: {
           action: {
             type: "string",
-            enum: ["create", "list", "install_cron", "run_due"],
+            enum: ["create", "list", "disable", "enable", "delete"],
             description: "Scheduler action to perform.",
           },
           jobId: {
@@ -98,29 +40,17 @@ export function createScheduleJobTool(deps = {}) {
             type: "string",
             description: "5-field cron expression for create. Minimum supported interval is 5 minutes.",
           },
-          tickSchedule: {
+          runAt: {
             type: "string",
-            description: "5-field cron expression used when installing the host cron tick.",
+            description: "ISO date-time for a one-time job. Use either runAt or schedule.",
           },
-          repoDir: {
+          message: {
             type: "string",
-            description: "Override the plugin repository root when installing cron.",
+            description: "Text sent to the current WeCom session when the job runs.",
           },
-          nodeBin: {
+          script: {
             type: "string",
-            description: "Override the Node binary used by the host cron job.",
-          },
-          configPath: {
-            type: "string",
-            description: "Override the OpenClaw config path used by the host cron job.",
-          },
-          logPath: {
-            type: "string",
-            description: "Override the scheduler log path used by the host cron job.",
-          },
-          entry: {
-            type: "string",
-            description: "Workspace script path under /workspace/exports/jobs/.",
+            description: "Shell script stored in the current agent exports and run in a one-off sandbox.",
           },
           timeoutSec: {
             type: "integer",
@@ -134,10 +64,6 @@ export function createScheduleJobTool(deps = {}) {
             type: "array",
             items: { type: "string" },
             description: "Optional notification phases, e.g. success/failure.",
-          },
-          agentId: {
-            type: "string",
-            description: "Optional agent override for run_due.",
           },
         },
         required: ["action"],
@@ -161,17 +87,27 @@ export function createScheduleJobTool(deps = {}) {
             });
             return jsonResult({ ok: true, action, jobs });
           }
-          if (action === "install_cron") {
-            const result = await installCron({
-              ...resolveInstallCronInput(input),
+          if (action === "disable" || action === "enable") {
+            const job = await setJobEnabled({
+              agentId: ctx.agentId,
+              config: ctx.config,
+              jobId: input.jobId,
+              enabled: action === "enable",
             });
-            return jsonResult({ ok: true, action, ...result });
+            return jsonResult({ ok: true, action, job });
           }
-          if (action === "run_due") {
-            const summary = await runDueTick({
-              agentId: normalizeString(input.agentId) || ctx.agentId,
+          if (action === "delete") {
+            const job = await getJob({
+              agentId: ctx.agentId,
+              config: ctx.config,
+              jobId: input.jobId,
             });
-            return jsonResult({ ok: true, action, summary });
+            await deleteJob({
+              agentId: ctx.agentId,
+              config: ctx.config,
+              jobId: input.jobId,
+            });
+            return jsonResult({ ok: true, action, job });
           }
           throw new Error(`unsupported action: ${input.action}`);
         } catch (error) {

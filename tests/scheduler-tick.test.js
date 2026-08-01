@@ -12,6 +12,8 @@ function createConfig(rootDir) {
       wecom: {
         schedulerRoot: path.join(rootDir, "scheduler"),
         workspaceExportsRoot: path.join(rootDir, "exports"),
+        sandboxUid: typeof process.getuid === "function" ? process.getuid() : 1000,
+        sandboxGid: typeof process.getgid === "function" ? process.getgid() : 1000,
       },
     },
     agents: {
@@ -45,7 +47,7 @@ describe("scheduler tick", () => {
       {
         jobId: "daily-report",
         schedule: "0 9 * * *",
-        entry: "/workspace/exports/jobs/daily-report/run.sh",
+        script: "#!/bin/sh\ntrue\n",
       },
       {
         agentId: "wecom-dm-01241",
@@ -137,7 +139,7 @@ describe("scheduler tick", () => {
       {
         jobId: "daily-report",
         schedule: "0 9 * * *",
-        entry: "/workspace/exports/jobs/daily-report/run.sh",
+        script: "#!/bin/sh\ntrue\n",
       },
       {
         agentId: "wecom-dm-01241",
@@ -173,7 +175,7 @@ describe("scheduler tick", () => {
       {
         jobId: "daily-report",
         schedule: "0 9 * * *",
-        entry: "/workspace/exports/jobs/daily-report/run.sh",
+        script: "#!/bin/sh\ntrue\n",
         notifyOn: ["failure"],
       },
       {

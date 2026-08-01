@@ -1,10 +1,11 @@
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { logger } from "../logger.js";
 import {
   resolveAgentExportsDirLocal,
   resolveAgentImportsDirLocal,
   resolveAgentWorkspaceDirLocal,
+  resolveSandboxOwner,
 } from "./workspace-template.js";
 
 const DEFAULT_SCHEDULER_ROOT = "/data/openclaw/scheduler";
@@ -13,6 +14,8 @@ const DEFAULT_TIMEOUT_SEC = 600;
 const MAX_TIMEOUT_SEC = 1800;
 const MIN_INTERVAL_MINUTES = 5;
 const JOB_ENTRY_ROOT = "/workspace/exports/jobs/";
+// 限制单个任务脚本大小，避免模型将大文件写入 Agent exports。
+const MAX_SCRIPT_BYTES = 64 * 1024;
 
 function normalizeString(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -42,17 +45,6 @@ function validateJobId(jobId) {
   const normalized = normalizeString(jobId).toLowerCase();
   if (!/^[a-z0-9_-]{1,64}$/.test(normalized)) {
     throw new Error("jobId must match ^[a-z0-9_-]{1,64}$");
-  }
-  return normalized;
-}
-
-function validateEntry(entry) {
-  const normalized = path.posix.normalize(normalizeString(entry));
-  if (!normalized.startsWith(JOB_ENTRY_ROOT)) {
-    throw new Error(`entry must stay under ${JOB_ENTRY_ROOT}`);
-  }
-  if (normalized.includes("/../") || normalized.endsWith("/..")) {
-    throw new Error(`entry must stay under ${JOB_ENTRY_ROOT}`);
   }
   return normalized;
 }
@@ -204,8 +196,10 @@ function validateMinimumInterval(schedule, parsed) {
 }
 
 function normalizeNotifyOn(value) {
-  const normalized = normalizeArray(value);
-  return normalized.length > 0 ? [...new Set(normalized)] : [...DEFAULT_NOTIFY_ON];
+  if (!Array.isArray(value)) {
+    return [...DEFAULT_NOTIFY_ON];
+  }
+  return [...new Set(normalizeArray(value))];
 }
 
 function normalizeTimeoutSec(value) {
@@ -263,25 +257,91 @@ export function resolveHostPathFromContainerPath({ containerPath, workspaceDir, 
   return path.join(workspaceDir, relativePath);
 }
 
+/** 校验周期或一次性时间，并计算首次执行时间。 */
+function resolveJobTiming(input, now) {
+  const schedule = normalizeString(input?.schedule);
+  const runAtInput = normalizeString(input?.runAt);
+  if (Boolean(schedule) === Boolean(runAtInput)) {
+    throw new Error("exactly one of schedule or runAt is required");
+  }
+
+  if (schedule) {
+    const parsedCron = parseCronExpression(schedule);
+    validateMinimumInterval(schedule, parsedCron);
+    return {
+      schedule,
+      nextRunAt: computeNextRun(parsedCron, now).toISOString(),
+    };
+  }
+
+  const runAtDate = new Date(runAtInput);
+  if (!Number.isFinite(runAtDate.getTime())) {
+    throw new Error("runAt must be a valid date-time");
+  }
+  if (runAtDate.getTime() <= now.getTime()) {
+    throw new Error("runAt must be in the future");
+  }
+  const runAt = runAtDate.toISOString();
+  return { runAt, nextRunAt: runAt };
+}
+
+/** 校验消息或脚本内容，并返回任务类型。 */
+function resolveJobContent(input, jobId) {
+  const message = normalizeString(input?.message);
+  const script = typeof input?.script === "string" ? input.script : "";
+  const hasMessage = Boolean(message);
+  const hasScript = Boolean(script.trim());
+  if (hasMessage === hasScript) {
+    throw new Error("exactly one of message or script is required");
+  }
+  if (hasScript && Buffer.byteLength(script, "utf8") > MAX_SCRIPT_BYTES) {
+    throw new Error(`script must not exceed ${MAX_SCRIPT_BYTES} bytes`);
+  }
+  return hasMessage
+    ? { kind: "message", message }
+    : { kind: "script", script, entry: `${JOB_ENTRY_ROOT}${jobId}/run.sh` };
+}
+
+/** 将脚本写入当前 Agent 的固定 exports 路径，并只调整该任务目录和文件的权限。 */
+async function writeJobScript({ config, agentId, jobId, script }) {
+  const jobDirectory = path.join(resolveAgentExportsDirLocal(agentId, config), "jobs", jobId);
+  const scriptPath = path.join(jobDirectory, "run.sh");
+  const owner = resolveSandboxOwner(config);
+  await mkdir(jobDirectory, { recursive: true, mode: 0o700 });
+  await writeFile(scriptPath, script, { encoding: "utf8", mode: 0o700 });
+  await chmod(jobDirectory, 0o700);
+  await chmod(scriptPath, 0o700);
+  await chown(jobDirectory, owner.uid, owner.gid);
+  await chown(scriptPath, owner.uid, owner.gid);
+}
+
 export async function createJob(input, ctx) {
   const agentId = ensureAgentId(ctx?.agentId);
   const jobId = validateJobId(input?.jobId);
-  const schedule = normalizeString(input?.schedule);
-  const parsedCron = parseCronExpression(schedule);
-  validateMinimumInterval(schedule, parsedCron);
-  const entry = validateEntry(input?.entry);
   const now = ctx?.now instanceof Date ? ctx.now : new Date();
+  const timing = resolveJobTiming(input, now);
+  const content = resolveJobContent(input, jobId);
   const createdAt = now.toISOString();
-  const nextRunAt = computeNextRun(parsedCron, now).toISOString();
+
+  if (content.kind === "script") {
+    await writeJobScript({
+      config: ctx?.config,
+      agentId,
+      jobId,
+      script: content.script,
+    });
+  }
 
   const job = {
     jobId,
     agentId,
     accountId: normalizeString(ctx?.accountId) || "default",
     enabled: input?.enabled !== false,
-    schedule,
+    ...timing,
+    ...(content.kind === "message"
+      ? { kind: content.kind, message: content.message }
+      : { kind: content.kind, entry: content.entry }),
     timezone: normalizeString(input?.timezone) || "Asia/Shanghai",
-    entry,
     timeoutSec: normalizeTimeoutSec(input?.timeoutSec),
     maxConcurrency: 1,
     notifyOn: normalizeNotifyOn(input?.notifyOn),
@@ -289,12 +349,18 @@ export async function createJob(input, ctx) {
     createdAt,
     updatedAt: createdAt,
     lastRunAt: null,
-    nextRunAt,
   };
 
   const paths = resolveJobPaths({ config: ctx?.config, agentId, jobId });
   await writeJsonFile(paths.jobFilePath, job);
-  logger.info("WeCom scheduler: created job", { agentId, jobId, schedule, entry });
+  logger.info("WeCom scheduler: created job", {
+    agentId,
+    jobId,
+    kind: job.kind,
+    schedule: job.schedule,
+    runAt: job.runAt,
+    entry: job.entry,
+  });
   return job;
 }
 
@@ -336,6 +402,21 @@ export async function saveJob(job, { config }) {
   const { jobFilePath } = resolveJobPaths({ config, agentId: normalizedAgentId, jobId: normalizedJobId });
   await writeJsonFile(jobFilePath, job);
   return job;
+}
+
+/**
+ * 修改当前 Agent 下任务的启用状态。
+ * 依赖 agentId/jobId 定位隔离目录；Tool 仅传入上下文中的 Agent ID。
+ */
+export async function setJobEnabled({ config, agentId, jobId, enabled }) {
+  const job = await getJob({ config, agentId, jobId });
+  const updatedJob = {
+    ...job,
+    enabled: Boolean(enabled),
+    updatedAt: new Date().toISOString(),
+  };
+  await saveJob(updatedJob, { config });
+  return updatedJob;
 }
 
 export async function deleteJob({ config, agentId, jobId }) {

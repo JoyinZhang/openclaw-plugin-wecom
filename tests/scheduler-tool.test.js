@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import plugin from "../index.js";
 import { createScheduleJobTool } from "../wecom/scheduler-tool.js";
+import { createJob, listJobs } from "../wecom/scheduler-store.js";
 
 function createConfig(rootDir) {
   return {
@@ -12,6 +13,8 @@ function createConfig(rootDir) {
       wecom: {
         schedulerRoot: path.join(rootDir, "scheduler"),
         workspaceExportsRoot: path.join(rootDir, "exports"),
+        sandboxUid: typeof process.getuid === "function" ? process.getuid() : 1000,
+        sandboxGid: typeof process.getgid === "function" ? process.getgid() : 1000,
       },
     },
     agents: {
@@ -19,6 +22,10 @@ function createConfig(rootDir) {
         {
           id: "wecom-dm-01241",
           workspace: path.join(rootDir, "workspaces", "wecom-dm-01241"),
+        },
+        {
+          id: "wecom-dm-05678",
+          workspace: path.join(rootDir, "workspaces", "wecom-dm-05678"),
         },
       ],
     },
@@ -81,6 +88,20 @@ describe("schedule_job tool", () => {
     assert.deepEqual(registeredNames, ["wecom_mcp", "stage_browser_media", "schedule_job"]);
   });
 
+  it("exposes only current-agent scheduler actions", () => {
+    const tool = createScheduleJobTool()({
+      agentId: "wecom-dm-01241",
+      agentAccountId: "default",
+      config,
+    });
+
+    assert.deepEqual(
+      tool.parameters.properties.action.enum,
+      ["create", "list", "disable", "enable", "delete"],
+    );
+    assert.equal(tool.parameters.properties.agentId, undefined);
+  });
+
   it("creates and lists jobs for the current agent", async () => {
     const tool = createScheduleJobTool()({
       agentId: "wecom-dm-01241",
@@ -92,7 +113,7 @@ describe("schedule_job tool", () => {
       action: "create",
       jobId: "daily-report",
       schedule: "0 9 * * *",
-      entry: "/workspace/exports/jobs/daily-report/run.sh",
+      message: "查看日报",
     });
     const createdPayload = JSON.parse(createResult.content[0].text);
     assert.equal(createdPayload.ok, true);
@@ -105,47 +126,85 @@ describe("schedule_job tool", () => {
     assert.equal(listPayload.jobs[0].jobId, "daily-report");
   });
 
-  it("installs the managed scheduler cron block via a constrained host action", async () => {
-    let installInput = null;
-    const tool = createScheduleJobTool({
-      async installCron(input) {
-        installInput = input;
-        return {
-          changed: true,
-          cronLine: "*/2 * * * * cd '/repo' && '/usr/bin/node' '/repo/scripts/wecom-scheduler-tick.js'",
-          updatedCrontab: "# BEGIN OPENCLAW_WECOM_SCHEDULER\n...\n# END OPENCLAW_WECOM_SCHEDULER\n",
-        };
-      },
-    })({
+  it("disables, enables, and deletes a job owned by the current agent", async () => {
+    const tool = createScheduleJobTool()({
       agentId: "wecom-dm-01241",
       agentAccountId: "default",
       config,
     });
 
-    const result = await tool.execute("tool-install", {
-      action: "install_cron",
-      tickSchedule: "*/2 * * * *",
+    await tool.execute("tool-create", {
+      action: "create",
+      jobId: "daily-report",
+      schedule: "0 9 * * *",
+      message: "查看日报",
     });
-    const payload = JSON.parse(result.content[0].text);
 
-    assert.equal(payload.ok, true);
-    assert.equal(payload.action, "install_cron");
-    assert.equal(payload.changed, true);
-    assert.match(payload.cronLine, /^\*\/2 /);
-    assert.equal(installInput.schedule, "*/2 * * * *");
+    const disabled = JSON.parse(
+      (await tool.execute("tool-disable", { action: "disable", jobId: "daily-report" })).content[0].text,
+    );
+    assert.equal(disabled.ok, true);
+    assert.equal(disabled.job.enabled, false);
+
+    const enabled = JSON.parse(
+      (await tool.execute("tool-enable", { action: "enable", jobId: "daily-report" })).content[0].text,
+    );
+    assert.equal(enabled.ok, true);
+    assert.equal(enabled.job.enabled, true);
+
+    const deleted = JSON.parse(
+      (await tool.execute("tool-delete", { action: "delete", jobId: "daily-report" })).content[0].text,
+    );
+    assert.equal(deleted.ok, true);
+    assert.equal(deleted.job.jobId, "daily-report");
+    assert.deepEqual(await listJobs({ config, agentId: "wecom-dm-01241" }), []);
   });
 
-  it("runs due jobs immediately via the host-side tick pipeline", async () => {
+  it("cannot see or modify a job owned by another agent", async () => {
+    await createJob(
+      {
+        jobId: "private-report",
+        schedule: "0 9 * * *",
+        message: "第二个 Agent 的提醒",
+      },
+      {
+        agentId: "wecom-dm-05678",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T01:45:00+08:00"),
+      },
+    );
+
+    const tool = createScheduleJobTool()({
+      agentId: "wecom-dm-01241",
+      agentAccountId: "default",
+      config,
+    });
+
+    const listed = JSON.parse(
+      (await tool.execute("tool-list", { action: "list" })).content[0].text,
+    );
+    assert.equal(listed.ok, true);
+    assert.deepEqual(listed.jobs, []);
+
+    const disabled = JSON.parse(
+      (await tool.execute("tool-disable", { action: "disable", jobId: "private-report" })).content[0].text,
+    );
+    assert.equal(disabled.ok, false);
+
+    const foreignJobs = await listJobs({ config, agentId: "wecom-dm-05678" });
+    assert.equal(foreignJobs.length, 1);
+    assert.equal(foreignJobs[0].enabled, true);
+  });
+
+  it("rejects former administrator actions without invoking their dependencies", async () => {
+    let administratorCalls = 0;
     const tool = createScheduleJobTool({
-      async runDueTick(input) {
-        assert.equal(input.agentId, "wecom-dm-01241");
-        return {
-          jobsSeen: 1,
-          jobsDue: 1,
-          jobsRun: 1,
-          outboxDelivered: 2,
-          notificationsSent: 0,
-        };
+      async installCron() {
+        administratorCalls += 1;
+      },
+      async runDueTick() {
+        administratorCalls += 1;
       },
     })({
       agentId: "wecom-dm-01241",
@@ -153,14 +212,14 @@ describe("schedule_job tool", () => {
       config,
     });
 
-    const result = await tool.execute("tool-run-due", {
-      action: "run_due",
-    });
-    const payload = JSON.parse(result.content[0].text);
-
-    assert.equal(payload.ok, true);
-    assert.equal(payload.action, "run_due");
-    assert.equal(payload.summary.jobsRun, 1);
-    assert.equal(payload.summary.outboxDelivered, 2);
+    const install = JSON.parse(
+      (await tool.execute("tool-install", { action: "install_cron" })).content[0].text,
+    );
+    const runDue = JSON.parse(
+      (await tool.execute("tool-run-due", { action: "run_due" })).content[0].text,
+    );
+    assert.equal(install.ok, false);
+    assert.equal(runDue.ok, false);
+    assert.equal(administratorCalls, 0);
   });
 });
