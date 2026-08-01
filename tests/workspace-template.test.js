@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import * as workspaceTemplate from "../wecom/workspace-template.js";
 import {
   upsertAgentIdOnlyEntry,
   ensureAgentExportsSandboxBind,
@@ -17,25 +18,51 @@ import {
 } from "../wecom/workspace-template.js";
 
 describe("upsertAgentIdOnlyEntry", () => {
-  it("adds heartbeat config when creating a dynamic agent entry", () => {
+  it("does not add heartbeat config when creating a dynamic agent entry", () => {
     const cfg = { agents: { list: [{ id: "main" }] } };
     const changed = upsertAgentIdOnlyEntry(cfg, "wecom-dm-lirui");
 
     assert.equal(changed, true);
     assert.deepEqual(cfg.agents.list, [
-      { id: "main" },
-      { id: "wecom-dm-lirui", heartbeat: {} },
+      { id: "main", heartbeat: { every: "0m" } },
+      { id: "wecom-dm-lirui" },
     ]);
   });
 
-  it("creates agents.list with main and new dynamic agent heartbeat config", () => {
+  it("explicitly disables main heartbeat when creating agents.list", () => {
     const cfg = {};
     const changed = upsertAgentIdOnlyEntry(cfg, "wecom-dm-lirui");
 
     assert.equal(changed, true);
     assert.deepEqual(cfg.agents.list, [
-      { id: "main", heartbeat: {} },
-      { id: "wecom-dm-lirui", heartbeat: {} },
+      { id: "main", heartbeat: { every: "0m" } },
+      { id: "wecom-dm-lirui" },
+    ]);
+  });
+
+  it("reconciles only empty heartbeat entries", () => {
+    const cfg = {
+      agents: {
+        list: [
+          { id: "main", heartbeat: {} },
+          { id: "wecom-dm-empty", heartbeat: {} },
+          { id: "wecom-dm-custom", heartbeat: { every: "5m" } },
+        ],
+      },
+    };
+
+    assert.equal(typeof workspaceTemplate.reconcileAgentHeartbeatConfig, "function");
+    const result = workspaceTemplate.reconcileAgentHeartbeatConfig(cfg);
+
+    assert.deepEqual(result, {
+      changed: true,
+      mainChanged: true,
+      updatedAgentIds: ["wecom-dm-empty"],
+    });
+    assert.deepEqual(cfg.agents.list, [
+      { id: "main", heartbeat: { every: "0m" } },
+      { id: "wecom-dm-empty" },
+      { id: "wecom-dm-custom", heartbeat: { every: "5m" } },
     ]);
   });
 

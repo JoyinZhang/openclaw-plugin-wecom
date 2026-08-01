@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import plugin from "../index.js";
+import {
+  getEnsuredDynamicAgentIds,
+  resetStateForTesting,
+} from "../wecom/state.js";
+import { ensureDynamicAgentListed } from "../wecom/workspace-template.js";
 
 function createTestPluginApi(input = {}) {
   const hooks = new Map();
@@ -52,16 +57,21 @@ describe("plugin register agent exports reconcile", () => {
     } else {
       process.env.OPENCLAW_STATE_DIR = originalStateDir;
     }
+    resetStateForTesting();
     rmSync(stateDir, { recursive: true, force: true });
   });
 
-  it("reconciles existing non-main agent exports binds at plugin startup", () => {
+  it("registers configured agents without touching config or workspace files", async () => {
     const writes = [];
     const exportsRoot = join(stateDir, "exports-root");
+    const workspaceRoot = join(stateDir, "workspace-root");
     const config = {
       channels: { wecom: { workspaceExportsRoot: exportsRoot } },
       agents: {
-        list: [{ id: "main", heartbeat: {} }, { id: "wecom-dm-startup", heartbeat: {} }],
+        list: [
+          { id: "main", heartbeat: { every: "0m" } },
+          { id: "wecom-dm-startup", workspace: workspaceRoot },
+        ],
       },
     };
     const api = createTestPluginApi({
@@ -78,15 +88,18 @@ describe("plugin register agent exports reconcile", () => {
     plugin.register(api);
 
     const exportsDir = join(exportsRoot, "wecom-dm-startup");
-    const importsDir = "/data/openclaw/workspaces/wecom-dm-startup/imports";
-    const expectedBind = exportsDir + ":/workspace/exports:rw";
-    const expectedImportsBind = importsDir + ":/workspace/imports:rw";
-    assert.equal(existsSync(exportsDir), true);
-    assert.equal(existsSync(importsDir), true);
-    assert.equal((statSync(exportsDir).mode & 0o777), 0o700);
-    assert.equal((statSync(importsDir).mode & 0o777), 0o700);
-    assert.deepEqual(config.agents.list[1].sandbox.docker.binds, [expectedBind, expectedImportsBind]);
-    assert.equal(writes.length, 1);
-    assert.deepEqual(writes[0].agents.list[1].sandbox.docker.binds, [expectedBind, expectedImportsBind]);
+    const importsDir = join(workspaceRoot, "imports");
+    assert.equal(existsSync(exportsDir), false);
+    assert.equal(existsSync(importsDir), false);
+    assert.equal(config.agents.list[1].sandbox, undefined);
+    assert.equal(writes.length, 0);
+    assert.equal(getEnsuredDynamicAgentIds().has("wecom-dm-startup"), true);
+
+    await ensureDynamicAgentListed(
+      "wecom-dm-startup",
+      join(stateDir, "missing-template"),
+      "main",
+    );
+    assert.equal(writes.length, 0);
   });
 });

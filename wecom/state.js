@@ -47,6 +47,30 @@ export function getEnsuredDynamicAgentIds() {
   return runtimeState.ensuredDynamicAgentIds;
 }
 
+/**
+ * 使用当前配置重建已初始化的动态 Agent 集合。
+ * 依赖 agents.list 中已完成管理员迁移的条目；插件注册时调用，避免消息热路径重复访问文件系统。
+ *
+ * @param {object} config OpenClaw 完整配置。
+ * @returns {Set<string>} 当前进程复用的动态 Agent ID 集合。
+ */
+export function initializeEnsuredDynamicAgentIds(config) {
+  // 保存本进程已完成初始化的 Agent ID，供消息入口做常数时间判断。
+  const ensuredAgentIds = runtimeState.ensuredDynamicAgentIds;
+  ensuredAgentIds.clear();
+
+  // 仅信任当前配置中的显式 Agent 条目，不扫描任何工作区目录。
+  const configuredAgents = Array.isArray(config?.agents?.list) ? config.agents.list : [];
+  for (const entry of configuredAgents) {
+    // Agent ID 统一为小写，保持与动态路由的标准化规则一致。
+    const agentId = String(entry?.id ?? "").trim().toLowerCase();
+    if (agentId && agentId !== "main") {
+      ensuredAgentIds.add(agentId);
+    }
+  }
+  return ensuredAgentIds;
+}
+
 export function getEnsureDynamicAgentWriteQueue() {
   return runtimeState.ensureDynamicAgentWriteQueue;
 }

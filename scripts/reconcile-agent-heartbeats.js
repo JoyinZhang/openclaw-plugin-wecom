@@ -1,0 +1,78 @@
+#!/usr/bin/env node
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { reconcileAgentHeartbeatConfig } from "../wecom/workspace-template.js";
+
+/** 解析管理员迁移命令参数；仅支持显式配置路径和 dry-run。 */
+function parseArgs(argv) {
+  const args = { config: null, dryRun: false };
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === "--dry-run") {
+      args.dryRun = true;
+    } else if (argument === "--config") {
+      args.config = argv[index + 1] || null;
+      index += 1;
+    } else if (argument === "--help" || argument === "-h") {
+      args.help = true;
+    } else {
+      throw new Error(`Unknown argument: ${argument}`);
+    }
+  }
+  return args;
+}
+
+/** 解析 OpenClaw 默认配置路径，依赖标准环境变量。 */
+function defaultConfigPath() {
+  if (process.env.OPENCLAW_CONFIG_PATH?.trim()) {
+    return process.env.OPENCLAW_CONFIG_PATH.trim();
+  }
+  const stateDir = process.env.OPENCLAW_STATE_DIR?.trim() || join(process.env.HOME || homedir(), ".openclaw");
+  return join(stateDir, "openclaw.json");
+}
+
+/** 输出迁移命令的管理员用法。 */
+function printHelp() {
+  console.log("Usage: node scripts/reconcile-agent-heartbeats.js [--config /path/openclaw.json] [--dry-run]");
+}
+
+/** 在原配置同目录写临时文件并原子替换，避免部分 JSON 覆盖生产配置。 */
+function writeJsonAtomic(filePath, data) {
+  const temporaryPath = join(dirname(filePath), `.openclaw-heartbeat-${process.pid}-${Date.now()}.tmp`);
+  writeFileSync(temporaryPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  renameSync(temporaryPath, filePath);
+}
+
+/** 执行一次精确 heartbeat 迁移；dry-run 不产生文件写入。 */
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    printHelp();
+    return;
+  }
+
+  const configPath = resolve(args.config || defaultConfigPath());
+  if (!existsSync(configPath)) {
+    throw new Error(`Config file not found: ${configPath}`);
+  }
+
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  const result = reconcileAgentHeartbeatConfig(config);
+  if (result.changed && !args.dryRun) {
+    writeJsonAtomic(configPath, config);
+  }
+
+  process.stdout.write(`${JSON.stringify({
+    ok: true,
+    dryRun: args.dryRun,
+    ...result,
+  }, null, 2)}\n`);
+}
+
+try {
+  main();
+} catch (error) {
+  process.stderr.write(`${error?.stack || error?.message || String(error)}\n`);
+  process.exitCode = 1;
+}

@@ -10,69 +10,16 @@ import { createImageStudioTool } from "./wecom/image-studio-tool.js";
 import { createStageBrowserMediaTool } from "./wecom/browser-media-tool.js";
 import { createScheduleJobTool } from "./wecom/scheduler-tool.js";
 import { resolveQwenImageToolsConfig, wecomPluginConfigSchema } from "./wecom/plugin-config.js";
-import { getSessionChatInfo, setOpenclawConfig, setRuntime } from "./wecom/state.js";
+import {
+  getSessionChatInfo,
+  initializeEnsuredDynamicAgentIds,
+  setOpenclawConfig,
+  setRuntime,
+} from "./wecom/state.js";
 import { buildReplyMediaGuidance } from "./wecom/ws-monitor.js";
 import { listAccountIds, resolveAccount } from "./wecom/accounts.js";
 import { createCallbackHandler } from "./wecom/callback-inbound.js";
 import { prepareWecomMessageToolParams } from "./wecom/outbound-sender-protocol.js";
-import { reconcileAgentExportsSandboxBinds } from "./wecom/workspace-template.js";
-
-
-function reconcileAgentSandboxConfigOnRegister(api) {
-  const result = reconcileAgentExportsSandboxBinds(api.config);
-  if (!result.changed) {
-    return;
-  }
-
-  logger.info("WeCom: reconciled agent sandbox config", {
-    agentIds: result.updatedAgentIds,
-    defaultsChanged: result.defaultsChanged === true,
-  });
-
-  const configRuntime = api.runtime?.config;
-  if (!configRuntime?.writeConfigFile) {
-    logger.warn("WeCom: agent sandbox config updated in memory but config write runtime is unavailable", {
-      agentIds: result.updatedAgentIds,
-      defaultsChanged: result.defaultsChanged === true,
-    });
-    return;
-  }
-
-  const hasChannels = api.config?.channels && typeof api.config.channels === "object";
-  if (!hasChannels) {
-    logger.warn("WeCom: skipping config write for agent sandbox config because config is missing channels", {
-      agentIds: result.updatedAgentIds,
-      defaultsChanged: result.defaultsChanged === true,
-      keys: Object.keys(api.config || {}),
-    });
-    return;
-  }
-
-  try {
-    const writeResult = configRuntime.writeConfigFile(api.config);
-    Promise.resolve(writeResult)
-      .then(() => {
-        logger.info("WeCom: persisted agent sandbox config", {
-          agentIds: result.updatedAgentIds,
-          defaultsChanged: result.defaultsChanged === true,
-        });
-      })
-      .catch((err) => {
-        logger.warn("WeCom: failed to persist agent sandbox config", {
-          agentIds: result.updatedAgentIds,
-          defaultsChanged: result.defaultsChanged === true,
-          error: err?.message || String(err),
-        });
-      });
-  } catch (err) {
-    logger.warn("WeCom: failed to persist agent sandbox config", {
-      agentIds: result.updatedAgentIds,
-      defaultsChanged: result.defaultsChanged === true,
-      error: err?.message || String(err),
-    });
-  }
-}
-
 const plugin = {
   id: "wecom",
   name: "Enterprise WeChat",
@@ -82,7 +29,7 @@ const plugin = {
     logger.info("Registering WeCom WS plugin");
     setRuntime(api.runtime);
     setOpenclawConfig(api.config);
-    reconcileAgentSandboxConfigOnRegister(api);
+    initializeEnsuredDynamicAgentIds(api.config);
     // Expose the WeCom MCP bridge through the channel-agent tool path as well.
     // The generic plugin-tool resolver may run on a different surface from channel plugins;
     // channel tools are included directly in PI agent tool construction.

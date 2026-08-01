@@ -789,6 +789,50 @@ export function seedAgentWorkspace(agentId, config, overrideTemplateDir) {
   }
 }
 
+/** 判断 heartbeat 是否为没有任何显式设置的空对象。 */
+function isEmptyHeartbeat(heartbeat) {
+  return Boolean(
+    heartbeat &&
+      typeof heartbeat === "object" &&
+      !Array.isArray(heartbeat) &&
+      Object.keys(heartbeat).length === 0,
+  );
+}
+
+/**
+ * 修正会触发 OpenClaw 默认心跳的空配置。
+ * 依赖 agents.list 的显式条目；管理员迁移脚本调用，非空自定义 heartbeat 始终保留。
+ *
+ * @param {object} cfg OpenClaw 完整配置。
+ * @returns {{changed: boolean, mainChanged: boolean, updatedAgentIds: string[]}} 迁移结果。
+ */
+export function reconcileAgentHeartbeatConfig(cfg) {
+  const agentEntries = Array.isArray(cfg?.agents?.list) ? cfg.agents.list : [];
+  let mainChanged = false;
+  const updatedAgentIds = [];
+
+  for (const entry of agentEntries) {
+    const normalizedId = String(entry?.id ?? "").trim().toLowerCase();
+    if (normalizedId === "main") {
+      if (entry.heartbeat == null || isEmptyHeartbeat(entry.heartbeat)) {
+        entry.heartbeat = { every: "0m" };
+        mainChanged = true;
+      }
+      continue;
+    }
+    if (normalizedId && isEmptyHeartbeat(entry?.heartbeat)) {
+      delete entry.heartbeat;
+      updatedAgentIds.push(normalizedId);
+    }
+  }
+
+  return {
+    changed: mainChanged || updatedAgentIds.length > 0,
+    mainChanged,
+    updatedAgentIds,
+  };
+}
+
 export function upsertAgentIdOnlyEntry(cfg, agentId, baseAgentId) {
   const normalizedId = String(agentId || "")
     .trim()
@@ -811,20 +855,27 @@ export function upsertAgentIdOnlyEntry(cfg, agentId, baseAgentId) {
   let changed = false;
   const nextList = [...currentList];
 
-  // Keep "main" as the explicit default when creating agents.list for the first time.
-  // Include heartbeat: {} so main inherits agents.defaults.heartbeat even when
-  // dynamic agents also have explicit heartbeat entries (hasExplicitHeartbeatAgents).
+  // 首次创建列表时显式禁用 main 心跳，避免 OpenClaw 自动恢复默认 30 分钟心跳。
+  // 新增动态 Agent 时也补齐缺失的 main 禁用配置，但保留非空自定义 heartbeat。
   if (nextList.length === 0) {
-    nextList.push({ id: "main", heartbeat: {} });
+    nextList.push({ id: "main", heartbeat: { every: "0m" } });
     existingIds.add("main");
     changed = true;
+  } else if (!existingIds.has(normalizedId)) {
+    // main 条目仅在创建新动态 Agent 时补齐，避免无关的既有条目更新产生配置写入。
+    const mainEntry = nextList.find(
+      (entry) => String(entry?.id ?? "").trim().toLowerCase() === "main",
+    );
+    if (mainEntry && (mainEntry.heartbeat == null || isEmptyHeartbeat(mainEntry.heartbeat))) {
+      mainEntry.heartbeat = { every: "0m" };
+      changed = true;
+    }
   }
 
   if (!existingIds.has(normalizedId)) {
-    const entry = { id: normalizedId, heartbeat: {} };
+    const entry = { id: normalizedId };
 
-    // Inherit inheritable properties from the base agent so the dynamic
-    // agent retains model, subagents (spawn permissions), and tool config.
+    // 继承基础 Agent 的模型、子 Agent 和工具设置，动态 Agent 不继承 heartbeat。
     if (baseAgentId) {
       const baseEntry = currentList.find(
         (e) => e && typeof e.id === "string" && e.id === baseAgentId,
@@ -873,6 +924,10 @@ export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId
     .trim()
     .toLowerCase();
   if (!normalizedId) {
+    return;
+  }
+
+  if (getEnsuredDynamicAgentIds().has(normalizedId)) {
     return;
   }
 
