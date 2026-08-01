@@ -8,7 +8,7 @@ import {
 import { createWeComMcpTool } from "./wecom/mcp-tool.js";
 import { createImageStudioTool } from "./wecom/image-studio-tool.js";
 import { createStageBrowserMediaTool } from "./wecom/browser-media-tool.js";
-import { createScheduleJobTool } from "./wecom/scheduler-tool.js";
+import { buildScheduleJobGuidance, createScheduleJobTool } from "./wecom/scheduler-tool.js";
 import { resolveQwenImageToolsConfig, wecomPluginConfigSchema } from "./wecom/plugin-config.js";
 import {
   getSessionChatInfo,
@@ -77,7 +77,11 @@ const plugin = {
       if (ctx.channelId !== "wecom") {
         return;
       }
-      const guidance = buildReplyMediaGuidance(api.config, ctx.agentId);
+      // 合并企微媒体和调度边界，确保只追加一个系统上下文片段。
+      const guidance = [
+        buildReplyMediaGuidance(api.config, ctx.agentId),
+        buildScheduleJobGuidance(),
+      ].filter(Boolean).join("\n\n");
       return { appendSystemContext: guidance };
     });
 

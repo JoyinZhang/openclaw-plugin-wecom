@@ -88,6 +88,39 @@ describe("schedule_job tool", () => {
     assert.deepEqual(registeredNames, ["wecom_mcp", "stage_browser_media", "schedule_job"]);
   });
 
+  it("adds scheduler guidance only to WeCom prompts", () => {
+    // 保存插件注册的提示词 Hook，直接验证 Agent 实际接收的系统上下文。
+    let promptHook;
+    const api = createTestPluginApi({
+      config,
+      on(name, handler) {
+        if (name === "before_prompt_build") {
+          promptHook = handler;
+        }
+      },
+    });
+
+    plugin.register(api);
+
+    assert.equal(typeof promptHook, "function");
+    // 企微上下文必须明确工具入口和不可绕过的管理员边界。
+    const wecomResult = promptHook({}, {
+      channelId: "wecom",
+      agentId: "wecom-dm-01241",
+    });
+    const guidance = wecomResult?.appendSystemContext ?? "";
+    assert.match(guidance, /schedule_job/);
+    assert.match(guidance, /cron/i);
+    assert.match(guidance, /install_cron/);
+    assert.match(guidance, /run_due/);
+    assert.match(guidance, /exec/i);
+    assert.match(guidance, /heredoc/i);
+    assert.match(guidance, /\/workspace/);
+    assert.match(guidance, /Do NOT assume \/workspace is a host path/i);
+
+    assert.equal(promptHook({}, { channelId: "telegram", agentId: "main" }), undefined);
+  });
+
   it("exposes only current-agent scheduler actions", () => {
     const tool = createScheduleJobTool()({
       agentId: "wecom-dm-01241",

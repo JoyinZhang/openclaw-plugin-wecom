@@ -15,6 +15,21 @@ function normalizeString(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+/**
+ * 生成企微 Agent 的定时任务工具指引。
+ * 依赖 schedule_job 的普通用户 action，用于提示词 Hook 约束模型不绕过管理员边界。
+ */
+export function buildScheduleJobGuidance() {
+  return [
+    "[WeCom scheduled task rule]",
+    "For reminders and scheduled work, MUST use the schedule_job tool.",
+    "For action=create, provide exactly one of schedule (a 5-field cron expression) or runAt (an ISO date-time), and exactly one of message or script.",
+    "Use only action=create/list/disable/enable/delete for jobs owned by the current Agent.",
+    "Do NOT invoke host cron, install_cron, run_due, the exec tool, shell scheduling commands, or heredoc to create or run schedules.",
+    "Do NOT assume /workspace is a host path or provide any host path; schedule_job stores scripts in the current Agent's isolated exports directory.",
+  ].join("\n");
+}
+
 export function createScheduleJobTool() {
   return (ctx = {}) => {
     return {
