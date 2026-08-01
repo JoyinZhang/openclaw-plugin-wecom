@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -132,6 +132,201 @@ describe("scheduler tick", () => {
       ),
     );
     assert.equal(ack.ok, true);
+  });
+
+  it("sends a one-time message directly and disables it after the first attempt", async () => {
+    await createJob(
+      {
+        jobId: "meeting-reminder",
+        runAt: "2026-05-28T09:00:00+08:00",
+        message: "该开会了",
+        notifyOn: [],
+      },
+      {
+        agentId: "wecom-dm-01241",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T08:45:00+08:00"),
+      },
+    );
+
+    let runCount = 0;
+    const sentTexts = [];
+    const runTick = () =>
+      runSchedulerTick({
+        config,
+        now: new Date("2026-05-28T09:00:00+08:00"),
+        async runJob() {
+          runCount += 1;
+          return { exitCode: 0 };
+        },
+        async sendText(payload) {
+          sentTexts.push(payload);
+          return { messageId: `text-${sentTexts.length}` };
+        },
+        async sendMedia() {
+          throw new Error("sendMedia should not be called");
+        },
+      });
+
+    const first = await runTick();
+    assert.equal(first.jobsRun, 1);
+    assert.equal(first.outboxDelivered, 0);
+    assert.equal(runCount, 0);
+    assert.equal(sentTexts.length, 1);
+    assert.equal(sentTexts[0].to, "wecom:01241");
+    assert.equal(sentTexts[0].text, "该开会了");
+
+    const jobs = await listJobs({ config, agentId: "wecom-dm-01241" });
+    assert.equal(jobs[0].enabled, false);
+    assert.equal(jobs[0].nextRunAt, null);
+    assert.equal(jobs[0].lastExitCode, 0);
+
+    const second = await runTick();
+    assert.equal(second.jobsRun, 0);
+    assert.equal(sentTexts.length, 1);
+  });
+
+  it("disables a one-time message job even when delivery fails", async () => {
+    await createJob(
+      {
+        jobId: "failed-reminder",
+        runAt: "2026-05-28T09:00:00+08:00",
+        message: "发送失败也不能重跑",
+        notifyOn: [],
+      },
+      {
+        agentId: "wecom-dm-01241",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T08:45:00+08:00"),
+      },
+    );
+
+    const summary = await runSchedulerTick({
+      config,
+      now: new Date("2026-05-28T09:00:00+08:00"),
+      async runJob() {
+        throw new Error("runJob should not be called");
+      },
+      async sendText() {
+        throw new Error("delivery unavailable");
+      },
+      async sendMedia() {
+        throw new Error("sendMedia should not be called");
+      },
+    });
+
+    assert.equal(summary.jobsRun, 1);
+    const jobs = await listJobs({ config, agentId: "wecom-dm-01241" });
+    assert.equal(jobs[0].enabled, false);
+    assert.equal(jobs[0].nextRunAt, null);
+    assert.equal(jobs[0].lastExitCode, 1);
+    assert.match(jobs[0].lastError, /delivery unavailable/);
+  });
+
+  it("uses an atomic lock so concurrent ticks execute the same job once", async () => {
+    await createJob(
+      {
+        jobId: "locked-report",
+        schedule: "0 9 * * *",
+        script: "#!/bin/sh\ntrue\n",
+      },
+      {
+        agentId: "wecom-dm-01241",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T08:45:00+08:00"),
+      },
+    );
+
+    let runCount = 0;
+    let releaseFirst;
+    let markFirstStarted;
+    const firstStarted = new Promise((resolve) => {
+      markFirstStarted = resolve;
+    });
+    const firstRelease = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    const runTick = () =>
+      runSchedulerTick({
+        config,
+        now: new Date("2026-05-28T09:00:00+08:00"),
+        async runJob() {
+          runCount += 1;
+          if (runCount === 1) {
+            markFirstStarted();
+            await firstRelease;
+          }
+          return { exitCode: 0 };
+        },
+        async sendText() {
+          return { messageId: "unused" };
+        },
+        async sendMedia() {
+          return { messageId: "unused" };
+        },
+      });
+
+    const firstTick = runTick();
+    await firstStarted;
+    const secondTick = runTick();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseFirst();
+    const [first, second] = await Promise.all([firstTick, secondTick]);
+
+    assert.equal(runCount, 1);
+    assert.equal(first.jobsRun + second.jobsRun, 1);
+  });
+
+  it("removes a stale lock before running a due job", async () => {
+    await createJob(
+      {
+        jobId: "stale-lock",
+        schedule: "0 9 * * *",
+        script: "#!/bin/sh\ntrue\n",
+        timeoutSec: 60,
+      },
+      {
+        agentId: "wecom-dm-01241",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T08:45:00+08:00"),
+      },
+    );
+
+    const lockPath = path.join(
+      tempRoot,
+      "scheduler",
+      "locks",
+      "wecom-dm-01241",
+      "stale-lock.lock",
+    );
+    await mkdir(path.dirname(lockPath), { recursive: true });
+    await writeFile(lockPath, "stale\n", "utf8");
+    const staleTime = new Date("2026-05-28T08:53:00+08:00");
+    await utimes(lockPath, staleTime, staleTime);
+
+    let runCount = 0;
+    const summary = await runSchedulerTick({
+      config,
+      now: new Date("2026-05-28T09:00:00+08:00"),
+      async runJob() {
+        runCount += 1;
+        return { exitCode: 0 };
+      },
+      async sendText() {
+        return { messageId: "unused" };
+      },
+      async sendMedia() {
+        return { messageId: "unused" };
+      },
+    });
+
+    assert.equal(summary.jobsRun, 1);
+    assert.equal(runCount, 1);
+    await assert.rejects(readFile(lockPath, "utf8"), /ENOENT/);
   });
 
   it("skips jobs that are not due yet", async () => {

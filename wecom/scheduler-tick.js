@@ -1,7 +1,8 @@
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { logger } from "../logger.js";
 import {
+  getJob,
   listJobs,
   resolveHostPathFromContainerPath,
   resolveJobRuntimePaths,
@@ -71,6 +72,70 @@ function buildRunResult(result) {
 function computeNextRunAt(job, now) {
   const parsed = schedulerStoreTesting.parseCronExpression(String(job?.schedule ?? ""));
   return schedulerStoreTesting.computeNextRun(parsed, now).toISOString();
+}
+
+/**
+ * 为单个 Agent 任务抢占原子文件锁。
+ * 依赖 schedulerRoot、任务超时和当前时间；返回 null 表示其他 Tick 正在执行该任务。
+ */
+export async function acquireJobLock({ config, job, now = new Date() }) {
+  // 锁目录固定在 schedulerRoot 的 Agent 边界内。
+  const schedulerRoot = schedulerStoreTesting.resolveSchedulerRoot(config);
+  const lockDirectory = path.join(schedulerRoot, "locks", String(job?.agentId ?? ""));
+  const lockPath = path.join(lockDirectory, `${String(job?.jobId ?? "")}.lock`);
+  const effectiveNow = now instanceof Date ? now : new Date(now);
+  // 任务超时之外额外保留五分钟，避免仍在收尾的任务被抢占。
+  const staleAfterMs = (Number(job?.timeoutSec) + 300) * 1000;
+
+  await mkdir(lockDirectory, { recursive: true });
+
+  /** 尝试创建独占锁；锁已存在时返回 null。 */
+  const tryOpenLock = async () => {
+    try {
+      return await open(lockPath, "wx");
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        return null;
+      }
+      throw error;
+    }
+  };
+
+  // 首次原子抢锁结果。
+  let handle = await tryOpenLock();
+  if (handle) {
+    return { handle, lockPath };
+  }
+
+  // 已存在锁的文件状态，用于判断是否超过恢复阈值。
+  let lockStat;
+  try {
+    lockStat = await stat(lockPath);
+  } catch (error) {
+    if (!error || typeof error !== "object" || error.code !== "ENOENT") {
+      throw error;
+    }
+  }
+
+  if (lockStat && effectiveNow.getTime() - lockStat.mtimeMs <= staleAfterMs) {
+    return null;
+  }
+
+  await rm(lockPath, { force: true });
+  handle = await tryOpenLock();
+  return handle ? { handle, lockPath } : null;
+}
+
+/**
+ * 关闭并删除当前 Tick 持有的任务锁。
+ * 即使关闭文件句柄失败，也会继续清理锁路径，避免任务永久阻塞。
+ */
+async function releaseJobLock(lock) {
+  try {
+    await lock.handle.close();
+  } finally {
+    await rm(lock.lockPath, { force: true });
+  }
 }
 
 async function collectAgentIds(config) {
@@ -257,46 +322,106 @@ export async function runSchedulerTick({
       }
 
       summary.jobsDue += 1;
-      const paths = resolveJobRuntimePaths({ config, agentId: job.agentId });
-      const runResult = buildRunResult(
-        await runJob({
-          job,
-          paths,
+      // 原子锁保证多个 Tick 进程不会同时执行同一任务。
+      const lock = await acquireJobLock({ config, job, now: effectiveNow });
+      if (!lock) {
+        continue;
+      }
+
+      try {
+        // 抢锁后重新读取，避免等待锁期间被停用或已经推进过执行时间。
+        const currentJob = await getJob({
           config,
-          now: effectiveNow,
-        }),
-      );
-      const outboxResult = await flushJobOutbox({
-        job,
-        paths,
-        config,
-        sendText,
-        sendMedia,
-      });
-      const notificationSent = await maybeSendRunNotification({
-        job,
-        config,
-        runResult,
-        sendText,
-      });
+          agentId: job.agentId,
+          jobId: job.jobId,
+        });
+        if (!isDueJob(currentJob, effectiveNow)) {
+          continue;
+        }
 
-      const updatedAt = effectiveNow.toISOString();
-      await saveJob(
-        {
-          ...job,
-          updatedAt,
-          lastRunAt: updatedAt,
-          nextRunAt: computeNextRunAt(job, effectiveNow),
-          lastExitCode: runResult.exitCode,
-          lastError: runResult.error || null,
-        },
-        { config },
-      );
+        const paths = resolveJobRuntimePaths({ config, agentId: currentJob.agentId });
+        // 默认没有 outbox 发送，只有脚本任务会刷新该目录。
+        let outboxResult = { delivered: 0 };
+        // 执行结果统一用于状态落盘和可选通知。
+        let runResult;
+        try {
+          if (currentJob.kind === "message") {
+            const to = resolveEffectiveNotifyTarget(currentJob);
+            if (!to) {
+              throw new Error(`job ${currentJob.jobId} has no resolvable notify target`);
+            }
+            await sendText({
+              cfg: config,
+              to,
+              text: String(currentJob.message ?? ""),
+              accountId: normalizeString(currentJob.accountId) || "default",
+            });
+            runResult = { exitCode: 0, error: "" };
+          } else {
+            runResult = buildRunResult(
+              await runJob({
+                job: currentJob,
+                paths,
+                config,
+                now: effectiveNow,
+              }),
+            );
+            outboxResult = await flushJobOutbox({
+              job: currentJob,
+              paths,
+              config,
+              sendText,
+              sendMedia,
+            });
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          runResult = { exitCode: 1, error: message };
+          logger.warn("WeCom scheduler: job execution failed", {
+            agentId: currentJob.agentId,
+            jobId: currentJob.jobId,
+            error: message,
+          });
+        }
 
-      summary.jobsRun += 1;
-      summary.outboxDelivered += outboxResult.delivered;
-      if (notificationSent) {
-        summary.notificationsSent += 1;
+        const updatedAt = effectiveNow.toISOString();
+        // runAt 存在即为一次性任务，首次尝试后无论结果都停用。
+        const oneTime = Boolean(normalizeString(currentJob.runAt));
+        await saveJob(
+          {
+            ...currentJob,
+            enabled: oneTime ? false : currentJob.enabled,
+            updatedAt,
+            lastRunAt: updatedAt,
+            nextRunAt: oneTime ? null : computeNextRunAt(currentJob, effectiveNow),
+            lastExitCode: runResult.exitCode,
+            lastError: runResult.error || null,
+          },
+          { config },
+        );
+
+        summary.jobsRun += 1;
+        summary.outboxDelivered += outboxResult.delivered;
+
+        try {
+          const notificationSent = await maybeSendRunNotification({
+            job: currentJob,
+            config,
+            runResult,
+            sendText,
+          });
+          if (notificationSent) {
+            summary.notificationsSent += 1;
+          }
+        } catch (error) {
+          logger.warn("WeCom scheduler: failed to send run notification", {
+            agentId: currentJob.agentId,
+            jobId: currentJob.jobId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        await releaseJobLock(lock);
       }
     }
   }
