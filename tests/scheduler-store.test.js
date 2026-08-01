@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -189,6 +189,48 @@ describe("scheduler store", () => {
       assert.equal(scriptStat.uid, process.getuid());
       assert.equal(scriptStat.gid, process.getgid());
     }
+  });
+
+  it("preserves Agent exports metadata across concurrent script jobs", {
+    skip: typeof process.getuid !== "function" || process.getuid() !== 0,
+  }, async () => {
+    // 使用与生产 sandbox 相同的非 root 属主，暴露共享父目录的恢复竞态。
+    const sandboxUid = 1000;
+    // sandbox 主组与 UID 保持一致。
+    const sandboxGid = 1000;
+    config.channels.wecom.sandboxUid = sandboxUid;
+    config.channels.wecom.sandboxGid = sandboxGid;
+
+    // 共享 exports 目录在任务创建前属于 sandbox，且保留自定义遍历权限。
+    const exportsDirectory = path.join(tempRoot, "exports", "wecom-dm-01241");
+    await mkdir(exportsDirectory, { recursive: true });
+    await chown(exportsDirectory, sandboxUid, sandboxGid);
+    await chmod(exportsDirectory, 0o750);
+
+    // 多个不同 jobId 绕过单任务锁并同时进入共享目录元数据切换流程。
+    const creations = Array.from({ length: 16 }, (_, index) =>
+      createJob(
+        {
+          jobId: `concurrent-${index}`,
+          runAt: "2026-08-01T10:00:00+08:00",
+          script: "#!/bin/sh\ntrue\n",
+          notifyOn: [],
+        },
+        {
+          agentId: "wecom-dm-01241",
+          accountId: "default",
+          config,
+          now: new Date("2026-08-01T09:00:00+08:00"),
+        },
+      ),
+    );
+    await Promise.all(creations);
+
+    // 并发流程结束后必须恢复最初的 sandbox 属主和权限。
+    const exportsStat = await stat(exportsDirectory);
+    assert.equal(exportsStat.uid, sandboxUid);
+    assert.equal(exportsStat.gid, sandboxGid);
+    assert.equal(exportsStat.mode & 0o777, 0o750);
   });
 
   it("restores exports permissions when temporary gateway ownership fails", async () => {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { logger } from "../logger.js";
 import { acquireFileLock, releaseFileLock } from "./scheduler-lock.js";
 import {
@@ -27,6 +28,10 @@ const DIRECTORY_OPEN_FLAGS = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fs
 const SCRIPT_CREATE_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
 // 创建任务 JSON 临时文件时要求文件不存在且禁止跟随符号链接。
 const JSON_CREATE_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
+// Agent 制品锁忙时的轮询间隔，避免并发任务直接失败。
+const ARTIFACT_LOCK_RETRY_MS = 25;
+// Agent 制品锁的最长等待时间，防止异常持锁永久阻塞用户请求。
+const ARTIFACT_LOCK_TIMEOUT_MS = 5000;
 
 function normalizeString(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -254,6 +259,44 @@ async function withJobMutationLock({ config, agentId, jobId }, operation) {
   if (!lock) {
     throw new Error(`job ${jobId} is busy`);
   }
+  try {
+    return await operation();
+  } finally {
+    await releaseFileLock(lock);
+  }
+}
+
+/** 返回单个 Agent 共享 exports 制品锁路径。 */
+function resolveAgentArtifactLockPath({ config, agentId }) {
+  return path.join(resolveSchedulerRoot(config), "artifact-locks", `${agentId}.lock`);
+}
+
+/**
+ * 等待获取单个 Agent 的跨进程制品锁。
+ * 依赖 Linux flock；不同 job 的共享 exports 元数据切换必须串行执行。
+ */
+async function acquireAgentArtifactLock({ config, agentId }) {
+  // 锁路径只包含已经标准化的 Agent ID。
+  const lockPath = resolveAgentArtifactLockPath({ config, agentId });
+  // 固定截止时间限制所有非阻塞 flock 重试的总时长。
+  const deadline = Date.now() + ARTIFACT_LOCK_TIMEOUT_MS;
+  while (true) {
+    // 当前尝试返回真实持有者或锁忙标记。
+    const lock = await acquireFileLock(lockPath);
+    if (lock) {
+      return lock;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`agent ${agentId} artifacts are busy`);
+    }
+    await delay(ARTIFACT_LOCK_RETRY_MS);
+  }
+}
+
+/** 在 Agent 制品锁内执行一次共享 exports 目录变更。 */
+async function withAgentArtifactLock({ config, agentId }, operation) {
+  // 已获取的持有者必须在操作结束后释放。
+  const lock = await acquireAgentArtifactLock({ config, agentId });
   try {
     return await operation();
   } finally {
@@ -661,12 +704,15 @@ async function createJobLocked(input, ctx, agentId, jobId) {
   const createdAt = now.toISOString();
 
   if (content.kind === "script") {
-    await writeJobScript({
-      config: ctx?.config,
-      agentId,
-      jobId,
-      script: content.script,
-    });
+    await withAgentArtifactLock(
+      { config: ctx?.config, agentId },
+      async () => await writeJobScript({
+        config: ctx?.config,
+        agentId,
+        jobId,
+        script: content.script,
+      }),
+    );
   }
 
   const job = {
@@ -801,19 +847,22 @@ export async function deleteJob({ config, agentId, jobId }) {
   const normalizedJobId = validateJobId(jobId);
   await withJobMutationLock(
     { config, agentId: normalizedAgentId, jobId: normalizedJobId },
-    async () => {
-      await removeJobArtifacts({
-        config,
-        agentId: normalizedAgentId,
-        jobId: normalizedJobId,
-      });
-      const { jobFilePath } = resolveJobPaths({
-        config,
-        agentId: normalizedAgentId,
-        jobId: normalizedJobId,
-      });
-      await rm(jobFilePath, { force: true });
-    },
+    async () => await withAgentArtifactLock(
+      { config, agentId: normalizedAgentId },
+      async () => {
+        await removeJobArtifacts({
+          config,
+          agentId: normalizedAgentId,
+          jobId: normalizedJobId,
+        });
+        const { jobFilePath } = resolveJobPaths({
+          config,
+          agentId: normalizedAgentId,
+          jobId: normalizedJobId,
+        });
+        await rm(jobFilePath, { force: true });
+      },
+    ),
   );
 }
 
