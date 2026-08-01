@@ -1,6 +1,9 @@
-import { chmod, chown, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import { lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { logger } from "../logger.js";
+import { acquireFileLock, releaseFileLock } from "./scheduler-lock.js";
 import {
   resolveAgentExportsDirLocal,
   resolveAgentImportsDirLocal,
@@ -14,8 +17,14 @@ const DEFAULT_TIMEOUT_SEC = 600;
 const MAX_TIMEOUT_SEC = 1800;
 const MIN_INTERVAL_MINUTES = 5;
 const JOB_ENTRY_ROOT = "/workspace/exports/jobs/";
+// Linux 目录句柄路径用于把后续操作锚定到已经校验的真实目录，避免路径替换竞态。
+const PROCESS_FD_ROOT = "/proc/self/fd";
 // 限制单个任务脚本大小，避免模型将大文件写入 Agent exports。
 const MAX_SCRIPT_BYTES = 64 * 1024;
+// 打开目录时禁止跟随最后一段符号链接。
+const DIRECTORY_OPEN_FLAGS = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
+// 创建临时脚本时要求文件不存在且禁止跟随符号链接。
+const SCRIPT_CREATE_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
 
 function normalizeString(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -228,6 +237,28 @@ function resolveJobPaths({ config, agentId, jobId }) {
   return { schedulerRoot, jobsDir, jobFilePath };
 }
 
+/** 返回 Agent/job 唯一对应的共享内核锁路径。 */
+function resolveJobLockPath({ config, agentId, jobId }) {
+  return path.join(resolveSchedulerRoot(config), "locks", agentId, `${jobId}.lock`);
+}
+
+/**
+ * 在任务共享锁内执行一次 store 写操作。
+ * 依赖 Linux flock；锁被 Tick 或其他用户操作持有时返回明确 busy 错误。
+ */
+async function withJobMutationLock({ config, agentId, jobId }, operation) {
+  const lockPath = resolveJobLockPath({ config, agentId, jobId });
+  const lock = await acquireFileLock(lockPath);
+  if (!lock) {
+    throw new Error(`job ${jobId} is busy`);
+  }
+  try {
+    return await operation();
+  } finally {
+    await releaseFileLock(lock);
+  }
+}
+
 async function writeJsonFile(filePath, payload) {
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
@@ -302,22 +333,294 @@ function resolveJobContent(input, jobId) {
     : { kind: "script", script, entry: `${JOB_ENTRY_ROOT}${jobId}/run.sh` };
 }
 
-/** 将脚本写入当前 Agent 的固定 exports 路径，并只调整该任务目录和文件的权限。 */
-async function writeJobScript({ config, agentId, jobId, script }) {
-  const jobDirectory = path.join(resolveAgentExportsDirLocal(agentId, config), "jobs", jobId);
-  const scriptPath = path.join(jobDirectory, "run.sh");
-  const owner = resolveSandboxOwner(config);
-  await mkdir(jobDirectory, { recursive: true, mode: 0o700 });
-  await writeFile(scriptPath, script, { encoding: "utf8", mode: 0o700 });
-  await chmod(jobDirectory, 0o700);
-  await chmod(scriptPath, 0o700);
-  await chown(jobDirectory, owner.uid, owner.gid);
-  await chown(scriptPath, owner.uid, owner.gid);
+/** 返回已打开目录的 Linux 句柄路径，供子项操作避免重新解析上级目录。 */
+function resolveFileHandlePath(handle, childName = "") {
+  return path.join(PROCESS_FD_ROOT, String(handle.fd), childName);
 }
 
-export async function createJob(input, ctx) {
-  const agentId = ensureAgentId(ctx?.agentId);
-  const jobId = validateJobId(input?.jobId);
+/**
+ * 打开真实目录并拒绝符号链接。
+ * 依赖 Linux O_NOFOLLOW；调用方使用返回句柄锚定后续子路径操作并负责关闭。
+ */
+async function openRealDirectory(directoryPath, label) {
+  try {
+    return await open(directoryPath, DIRECTORY_OPEN_FLAGS);
+  } catch (error) {
+    if (error && typeof error === "object" && ["ELOOP", "ENOTDIR"].includes(error.code)) {
+      throw new Error(`${label} must not be a symbolic link`, { cause: error });
+    }
+    throw error;
+  }
+}
+
+/**
+ * 在已打开父目录中创建或打开真实子目录。
+ * 依赖父目录句柄和固定子目录名；返回的句柄由调用方关闭。
+ */
+async function openOrCreateChildDirectory(parentHandle, childName, label) {
+  const directoryPath = resolveFileHandlePath(parentHandle, childName);
+  try {
+    await mkdir(directoryPath, { mode: 0o700 });
+  } catch (error) {
+    if (!error || typeof error !== "object" || error.code !== "EEXIST") {
+      throw error;
+    }
+  }
+  return await openRealDirectory(directoryPath, label);
+}
+
+/**
+ * 在已打开父目录中打开现有真实子目录。
+ * 依赖父目录句柄；目录不存在时返回 null，符号链接仍明确拒绝。
+ */
+async function openExistingChildDirectory(parentHandle, childName, label) {
+  const directoryPath = resolveFileHandlePath(parentHandle, childName);
+  try {
+    return await openRealDirectory(directoryPath, label);
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
+ * 临时把目录收紧为当前 Gateway 进程独占，并返回原始元数据。
+ * 依赖 Gateway 与 sandbox 使用不同 UID；写入完成后必须调用 restoreDirectoryMetadata。
+ */
+async function secureDirectoryForGateway(handle) {
+  const original = await handle.stat();
+  const gatewayUid = typeof process.getuid === "function" ? process.getuid() : original.uid;
+  const gatewayGid = typeof process.getgid === "function" ? process.getgid() : original.gid;
+  try {
+    await handle.chmod(0o000);
+    await handle.chown(gatewayUid, gatewayGid);
+    await handle.chmod(0o700);
+  } catch (error) {
+    try {
+      await restoreDirectoryMetadata(handle, original);
+    } catch (restoreError) {
+      throw new AggregateError(
+        [error, restoreError],
+        "failed to secure directory for Gateway and restore its metadata",
+      );
+    }
+    throw error;
+  }
+  return original;
+}
+
+/**
+ * 恢复目录原有属主和权限。
+ * 依赖 secureDirectoryForGateway 返回的元数据；用于结束 Gateway 临时独占。
+ */
+async function restoreDirectoryMetadata(handle, original) {
+  await handle.chmod(0o700);
+  await handle.chown(original.uid, original.gid);
+  await handle.chmod(original.mode & 0o777);
+}
+
+/** 确认目标脚本不是符号链接；目录已独占，因此检查后不会被 Agent 替换。 */
+async function rejectSymlinkedScript(scriptPath) {
+  try {
+    const scriptStat = await lstat(scriptPath);
+    if (scriptStat.isSymbolicLink()) {
+      throw new Error("run.sh must not be a symbolic link");
+    }
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+}
+
+/**
+ * 将脚本原子写入已独占的任务目录。
+ * 依赖真实任务目录句柄和 sandbox 属主；临时文件不会暴露半写入内容。
+ */
+async function writeScriptAtomically({ jobHandle, script, owner }) {
+  const scriptPath = resolveFileHandlePath(jobHandle, "run.sh");
+  await rejectSymlinkedScript(scriptPath);
+
+  // 随机临时文件名避免多个 Gateway 写入尝试相互覆盖。
+  const tempName = `.run.sh.${process.pid}.${randomUUID()}.tmp`;
+  const tempPath = resolveFileHandlePath(jobHandle, tempName);
+  let tempHandle;
+  try {
+    tempHandle = await open(tempPath, SCRIPT_CREATE_FLAGS, 0o700);
+    await tempHandle.writeFile(script, "utf8");
+    await tempHandle.chmod(0o700);
+    await tempHandle.chown(owner.uid, owner.gid);
+    await tempHandle.close();
+    tempHandle = undefined;
+    await rename(tempPath, scriptPath);
+  } finally {
+    if (tempHandle) {
+      await tempHandle.close();
+    }
+    await rm(tempPath, { force: true });
+  }
+}
+
+/**
+ * 将脚本写入当前 Agent 的固定 exports 路径。
+ * 依赖 Linux 目录句柄和 Gateway/sandbox UID 隔离；拒绝任一可写子路径的符号链接。
+ */
+async function writeJobScript({ config, agentId, jobId, script }) {
+  const exportsDirectory = resolveAgentExportsDirLocal(agentId, config);
+  const owner = resolveSandboxOwner(config);
+  await mkdir(exportsDirectory, { recursive: true, mode: 0o700 });
+
+  // 三层目录句柄及其原始元数据用于逐层阻止 Agent 并发替换路径。
+  const exportsHandle = await openRealDirectory(exportsDirectory, "agent exports directory");
+  let exportsMetadata;
+  let jobsHandle;
+  let jobsMetadata;
+  let jobHandle;
+  let jobMetadata;
+  let completed = false;
+  try {
+    exportsMetadata = await secureDirectoryForGateway(exportsHandle);
+    jobsHandle = await openOrCreateChildDirectory(exportsHandle, "jobs", "jobs directory");
+    jobsMetadata = await secureDirectoryForGateway(jobsHandle);
+    jobHandle = await openOrCreateChildDirectory(jobsHandle, jobId, "job directory");
+    jobMetadata = await secureDirectoryForGateway(jobHandle);
+    await writeScriptAtomically({ jobHandle, script, owner });
+    await jobHandle.chown(owner.uid, owner.gid);
+    await jobHandle.chmod(0o700);
+    completed = true;
+  } finally {
+    if (jobHandle) {
+      if (!completed && jobMetadata) {
+        await restoreDirectoryMetadata(jobHandle, jobMetadata);
+      }
+      await jobHandle.close();
+    }
+    if (jobsHandle) {
+      if (jobsMetadata) {
+        await restoreDirectoryMetadata(jobsHandle, jobsMetadata);
+      }
+      await jobsHandle.close();
+    }
+    if (exportsMetadata) {
+      await restoreDirectoryMetadata(exportsHandle, exportsMetadata);
+    }
+    await exportsHandle.close();
+  }
+}
+
+/**
+ * 打开并临时独占一个任务制品目录。
+ * 依赖已独占的 exports 父目录；目录不存在时仍返回可恢复的根目录描述。
+ */
+async function prepareJobArtifactDirectory(exportsHandle, rootName, jobId) {
+  let rootHandle;
+  let rootMetadata;
+  let jobHandle;
+  let jobMetadata;
+  try {
+    rootHandle = await openExistingChildDirectory(
+      exportsHandle,
+      rootName,
+      `${rootName} directory`,
+    );
+    if (!rootHandle) {
+      return null;
+    }
+    rootMetadata = await secureDirectoryForGateway(rootHandle);
+    jobHandle = await openExistingChildDirectory(
+      rootHandle,
+      jobId,
+      `${rootName} job directory`,
+    );
+    if (jobHandle) {
+      jobMetadata = await secureDirectoryForGateway(jobHandle);
+    }
+    return {
+      rootHandle,
+      rootMetadata,
+      jobHandle,
+      jobMetadata,
+      jobPath: resolveFileHandlePath(rootHandle, jobId),
+      removed: false,
+    };
+  } catch (error) {
+    if (jobHandle) {
+      if (jobMetadata) {
+        await restoreDirectoryMetadata(jobHandle, jobMetadata);
+      }
+      await jobHandle.close();
+    }
+    if (rootHandle) {
+      if (rootMetadata) {
+        await restoreDirectoryMetadata(rootHandle, rootMetadata);
+      }
+      await rootHandle.close();
+    }
+    throw error;
+  }
+}
+
+/**
+ * 删除任务对应的 jobs 与 outbox 目录。
+ * 依赖 Gateway/sandbox UID 隔离；全部路径验证完成后才删除，拒绝任何符号链接。
+ */
+async function removeJobArtifacts({ config, agentId, jobId }) {
+  const exportsDirectory = resolveAgentExportsDirLocal(agentId, config);
+  let exportsHandle;
+  try {
+    exportsHandle = await openRealDirectory(exportsDirectory, "agent exports directory");
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+
+  let exportsMetadata;
+  const artifacts = [];
+  try {
+    exportsMetadata = await secureDirectoryForGateway(exportsHandle);
+    for (const rootName of ["jobs", "outbox"]) {
+      const artifact = await prepareJobArtifactDirectory(exportsHandle, rootName, jobId);
+      if (artifact) {
+        artifacts.push(artifact);
+      }
+    }
+
+    for (const artifact of artifacts) {
+      if (artifact.jobHandle) {
+        await rm(artifact.jobPath, { recursive: true, force: true });
+        artifact.removed = true;
+      }
+    }
+  } finally {
+    for (const artifact of [...artifacts].reverse()) {
+      if (artifact.jobHandle) {
+        if (!artifact.removed && artifact.jobMetadata) {
+          await restoreDirectoryMetadata(artifact.jobHandle, artifact.jobMetadata);
+        }
+        await artifact.jobHandle.close();
+      }
+      if (artifact.rootMetadata) {
+        await restoreDirectoryMetadata(artifact.rootHandle, artifact.rootMetadata);
+      }
+      await artifact.rootHandle.close();
+    }
+    if (exportsMetadata) {
+      await restoreDirectoryMetadata(exportsHandle, exportsMetadata);
+    }
+    await exportsHandle.close();
+  }
+}
+
+/**
+ * 在已持有任务锁时完成内容校验、脚本落盘和任务记录保存。
+ * 依赖调用方传入已标准化的 Agent/job ID；不得绕过 createJob 直接调用。
+ */
+async function createJobLocked(input, ctx, agentId, jobId) {
   const now = ctx?.now instanceof Date ? ctx.now : new Date();
   const timing = resolveJobTiming(input, now);
   const content = resolveJobContent(input, jobId);
@@ -345,7 +648,8 @@ export async function createJob(input, ctx) {
     timeoutSec: normalizeTimeoutSec(input?.timeoutSec),
     maxConcurrency: 1,
     notifyOn: normalizeNotifyOn(input?.notifyOn),
-    notifyTarget: normalizeString(input?.notifyTarget) || "session-default",
+    // 普通任务的发送目标只能由当前 Agent 会话派生，禁止模型覆盖。
+    notifyTarget: "session-default",
     createdAt,
     updatedAt: createdAt,
     lastRunAt: null,
@@ -362,6 +666,19 @@ export async function createJob(input, ctx) {
     entry: job.entry,
   });
   return job;
+}
+
+/**
+ * 创建当前 Agent 的调度任务。
+ * 依赖上下文 Agent ID 和共享内核锁；运行中的同名任务会返回 busy。
+ */
+export async function createJob(input, ctx) {
+  const agentId = ensureAgentId(ctx?.agentId);
+  const jobId = validateJobId(input?.jobId);
+  return await withJobMutationLock(
+    { config: ctx?.config, agentId, jobId },
+    async () => await createJobLocked(input, ctx, agentId, jobId),
+  );
 }
 
 export async function listJobs({ config, agentId }) {
@@ -406,24 +723,64 @@ export async function saveJob(job, { config }) {
 
 /**
  * 修改当前 Agent 下任务的启用状态。
- * 依赖 agentId/jobId 定位隔离目录；Tool 仅传入上下文中的 Agent ID。
+ * 依赖共享任务锁和 Agent/job 隔离目录；恢复周期任务时从当前时间重新排期。
  */
-export async function setJobEnabled({ config, agentId, jobId, enabled }) {
-  const job = await getJob({ config, agentId, jobId });
-  const updatedJob = {
-    ...job,
-    enabled: Boolean(enabled),
-    updatedAt: new Date().toISOString(),
-  };
-  await saveJob(updatedJob, { config });
-  return updatedJob;
+export async function setJobEnabled({ config, agentId, jobId, enabled, now = new Date() }) {
+  const normalizedAgentId = ensureAgentId(agentId);
+  const normalizedJobId = validateJobId(jobId);
+  const effectiveNow = now instanceof Date ? now : new Date(now);
+  const nextEnabled = Boolean(enabled);
+  return await withJobMutationLock(
+    { config, agentId: normalizedAgentId, jobId: normalizedJobId },
+    async () => {
+      const job = await getJob({
+        config,
+        agentId: normalizedAgentId,
+        jobId: normalizedJobId,
+      });
+      if (nextEnabled && job.runAt && (job.lastAttemptAt || job.lastRunAt)) {
+        throw new Error(`one-time job ${normalizedJobId} has already been attempted`);
+      }
+
+      // 周期任务恢复时跳过停用期间的历史时间点，防止立即补跑过期任务。
+      const nextRunAt = nextEnabled && job.schedule
+        ? computeNextRun(parseCronExpression(job.schedule), effectiveNow).toISOString()
+        : job.nextRunAt;
+      const updatedJob = {
+        ...job,
+        enabled: nextEnabled,
+        nextRunAt,
+        updatedAt: effectiveNow.toISOString(),
+      };
+      await saveJob(updatedJob, { config });
+      return updatedJob;
+    },
+  );
 }
 
+/**
+ * 删除当前 Agent 下的任务记录。
+ * 依赖共享任务锁；运行中的任务返回 busy，避免 Tick 保存时复活记录。
+ */
 export async function deleteJob({ config, agentId, jobId }) {
   const normalizedAgentId = ensureAgentId(agentId);
   const normalizedJobId = validateJobId(jobId);
-  const { jobFilePath } = resolveJobPaths({ config, agentId: normalizedAgentId, jobId: normalizedJobId });
-  await rm(jobFilePath, { force: true });
+  await withJobMutationLock(
+    { config, agentId: normalizedAgentId, jobId: normalizedJobId },
+    async () => {
+      await removeJobArtifacts({
+        config,
+        agentId: normalizedAgentId,
+        jobId: normalizedJobId,
+      });
+      const { jobFilePath } = resolveJobPaths({
+        config,
+        agentId: normalizedAgentId,
+        jobId: normalizedJobId,
+      });
+      await rm(jobFilePath, { force: true });
+    },
+  );
 }
 
 export function resolveJobRuntimePaths({ config, agentId }) {

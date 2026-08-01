@@ -806,6 +806,11 @@ function isEmptyHeartbeat(heartbeat) {
   );
 }
 
+/** 判断 Agent ID 是否属于企微动态私聊或群聊 Agent。 */
+function isDynamicWecomAgentId(agentId) {
+  return /^wecom-(?:(?:.+)-)?(?:dm|group)-.+$/.test(agentId);
+}
+
 /**
  * 修正会触发 OpenClaw 默认心跳的空配置。
  * 依赖 agents.list 的显式条目；管理员迁移脚本调用，非空自定义 heartbeat 始终保留。
@@ -827,7 +832,7 @@ export function reconcileAgentHeartbeatConfig(cfg) {
       }
       continue;
     }
-    if (normalizedId && isEmptyHeartbeat(entry?.heartbeat)) {
+    if (isDynamicWecomAgentId(normalizedId) && isEmptyHeartbeat(entry?.heartbeat)) {
       delete entry.heartbeat;
       updatedAgentIds.push(normalizedId);
     }

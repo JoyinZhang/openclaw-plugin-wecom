@@ -62,6 +62,7 @@
     "dependencies": {
         "@wecom/aibot-node-sdk": "^1.0.6",
         "file-type": "^21.3.0",
+        "json5": "^2.2.3",
         "pinyin-pro": "^3.28.0"
     }
 }

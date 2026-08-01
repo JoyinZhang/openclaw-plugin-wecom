@@ -133,6 +133,7 @@ describe("schedule_job tool", () => {
       ["create", "list", "disable", "enable", "delete"],
     );
     assert.equal(tool.parameters.properties.agentId, undefined);
+    assert.equal(tool.parameters.properties.notifyTarget, undefined);
   });
 
   it("creates and lists jobs for the current agent", async () => {

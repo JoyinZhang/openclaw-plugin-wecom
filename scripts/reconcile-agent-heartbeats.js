@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import JSON5 from "json5";
 import { reconcileAgentHeartbeatConfig } from "../wecom/workspace-template.js";
 
 /** 解析管理员迁移命令参数；仅支持显式配置路径和 dry-run。 */
@@ -21,7 +22,11 @@ function parseArgs(argv) {
     if (argument === "--dry-run") {
       args.dryRun = true;
     } else if (argument === "--config") {
-      args.config = argv[index + 1] || null;
+      const configPath = argv[index + 1];
+      if (!configPath || configPath.startsWith("--")) {
+        throw new Error("--config requires a path");
+      }
+      args.config = configPath;
       index += 1;
     } else if (argument === "--help" || argument === "-h") {
       args.help = true;
@@ -83,7 +88,10 @@ function main() {
     throw new Error(`Config file not found: ${configPath}`);
   }
 
-  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  const config = JSON5.parse(readFileSync(configPath, "utf8"));
+  if (Object.hasOwn(config, "$include")) {
+    throw new Error("$include is not supported by this targeted migration");
+  }
   const result = reconcileAgentHeartbeatConfig(config);
   if (result.changed && !args.dryRun) {
     writeJsonAtomic(configPath, config);

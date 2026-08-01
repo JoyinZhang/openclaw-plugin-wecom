@@ -28,6 +28,7 @@ describe("reconcile-agent-heartbeats script", () => {
           { id: "main", heartbeat: {} },
           { id: "wecom-dm-empty", heartbeat: {} },
           { id: "wecom-dm-custom", heartbeat: { every: "5m" } },
+          { id: "research", heartbeat: {} },
         ],
       },
     };
@@ -55,9 +56,74 @@ describe("reconcile-agent-heartbeats script", () => {
         { id: "main", heartbeat: { every: "0m" } },
         { id: "wecom-dm-empty" },
         { id: "wecom-dm-custom", heartbeat: { every: "5m" } },
+        { id: "research", heartbeat: {} },
       ],
     );
     // 原子替换后必须保留包含凭据的配置文件权限。
     assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+  });
+
+  it("accepts JSON5 comments and trailing commas", async () => {
+    await writeFile(
+      configPath,
+      `{
+        // OpenClaw 配置允许 JSON5 注释。
+        agents: {
+          list: [
+            { id: "main", heartbeat: {}, },
+            { id: "wecom-dm-json5", heartbeat: {}, },
+          ],
+        },
+      }\n`,
+      "utf8",
+    );
+
+    const applied = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "--config", configPath],
+      { encoding: "utf8" },
+    );
+    assert.equal(applied.status, 0, applied.stderr);
+    assert.deepEqual(
+      JSON.parse(await readFile(configPath, "utf8")).agents.list,
+      [
+        { id: "main", heartbeat: { every: "0m" } },
+        { id: "wecom-dm-json5" },
+      ],
+    );
+  });
+
+  it("rejects include-based configs instead of silently skipping agents", async () => {
+    await writeFile(
+      configPath,
+      `{
+        "$include": "./agents.json"
+      }\n`,
+      "utf8",
+    );
+
+    const applied = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "--config", configPath],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(applied.status, 0);
+    assert.match(applied.stderr, /\$include is not supported/);
+  });
+
+  it("rejects a missing --config value", () => {
+    const applied = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "--config"],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          OPENCLAW_CONFIG_PATH: path.join(tempRoot, "must-not-be-read.json"),
+        },
+      },
+    );
+    assert.notEqual(applied.status, 0);
+    assert.match(applied.stderr, /--config requires a path/);
   });
 });

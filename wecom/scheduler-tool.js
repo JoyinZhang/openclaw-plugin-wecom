@@ -71,10 +71,6 @@ export function createScheduleJobTool() {
             type: "integer",
             description: "Optional sandbox timeout in seconds. Default 600, max 1800.",
           },
-          notifyTarget: {
-            type: "string",
-            description: "Optional notification target. Default session-default.",
-          },
           notifyOn: {
             type: "array",
             items: { type: "string" },
