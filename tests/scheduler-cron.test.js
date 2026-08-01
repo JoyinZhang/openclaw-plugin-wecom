@@ -20,6 +20,10 @@ describe("scheduler cron helpers", () => {
     assert.match(line, /^\*\/2 \* \* \* \* /);
     assert.match(line, /OPENCLAW_CONFIG='\/root\/.openclaw\/openclaw.json'/);
     assert.match(line, /cd '\/data\/hyk-openclaw\/openclaw-plugin-wecom'/);
+    assert.match(
+      line,
+      /cd '\/data\/hyk-openclaw\/openclaw-plugin-wecom' && OPENCLAW_CONFIG='\/root\/.openclaw\/openclaw.json' '\/usr\/bin\/node'/,
+    );
     assert.match(line, /'\/usr\/bin\/node' '\/data\/hyk-openclaw\/openclaw-plugin-wecom\/scripts\/wecom-scheduler-tick\.js'/);
     assert.match(line, />> '\/data\/openclaw\/scheduler\/wecom-scheduler\.log' 2>&1$/);
   });

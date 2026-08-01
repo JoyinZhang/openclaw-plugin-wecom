@@ -62,9 +62,8 @@ export function buildSchedulerCronLine({
   const scriptPath = `${resolvedRepoDir}/scripts/wecom-scheduler-tick.js`;
   return [
     normalizeString(schedule, DEFAULT_CRON_SCHEDULE),
-    `OPENCLAW_CONFIG=${shellQuoteSingle(normalizeString(configPath, DEFAULT_CONFIG_PATH))}`,
     `cd ${shellQuoteSingle(resolvedRepoDir)}`,
-    `&& ${shellQuoteSingle(normalizeString(nodeBin, "/usr/bin/node"))}`,
+    `&& OPENCLAW_CONFIG=${shellQuoteSingle(normalizeString(configPath, DEFAULT_CONFIG_PATH))} ${shellQuoteSingle(normalizeString(nodeBin, "/usr/bin/node"))}`,
     shellQuoteSingle(scriptPath),
     `>> ${shellQuoteSingle(normalizeString(logPath, DEFAULT_LOG_PATH))} 2>&1`,
   ].join(" ");
