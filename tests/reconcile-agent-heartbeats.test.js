@@ -53,7 +53,7 @@ describe("reconcile-agent-heartbeats script", () => {
     assert.deepEqual(
       migrated.agents.list,
       [
-        { id: "main", heartbeat: { every: "0m" } },
+        { id: "main", heartbeat: {} },
         { id: "wecom-dm-empty" },
         { id: "wecom-dm-custom", heartbeat: { every: "5m" } },
         { id: "research", heartbeat: {} },
@@ -87,7 +87,7 @@ describe("reconcile-agent-heartbeats script", () => {
     assert.deepEqual(
       JSON.parse(await readFile(configPath, "utf8")).agents.list,
       [
-        { id: "main", heartbeat: { every: "0m" } },
+        { id: "main", heartbeat: {} },
         { id: "wecom-dm-json5" },
       ],
     );

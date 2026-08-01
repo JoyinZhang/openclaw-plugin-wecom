@@ -238,9 +238,11 @@ async function writeAckFile(ackHandle, fileName, payload) {
   try {
     tempHandle = await open(tempPath, ACK_CREATE_FLAGS, 0o600);
     await tempHandle.writeFile(`${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    await tempHandle.sync();
     await tempHandle.close();
     tempHandle = undefined;
     await rename(tempPath, ackPath);
+    await ackHandle.sync();
   } finally {
     if (tempHandle) {
       await tempHandle.close();
@@ -266,16 +268,20 @@ function buildOutboxSourceSignature(sourceStat, raw) {
 }
 
 /**
- * 判断当前源文件是否已有成功 ack。
- * 依赖 ack 中的 sourceSignature；失败 ack 或源文件变化均允许重试。
+ * 判断当前源文件是否已有不可自动重试的 ack。
+ * 依赖 durable claim 与 sourceSignature；源文件变化后才允许再次发送。
  */
-async function hasSuccessfulAck(ackHandle, fileName, sourceSignature) {
+async function hasTerminalAck(ackHandle, fileName, sourceSignature) {
   let ackFileHandle;
   try {
     const ackPath = resolveFileHandlePath(ackHandle, fileName);
     ackFileHandle = await open(ackPath, FILE_READ_FLAGS);
     const ack = JSON.parse(await ackFileHandle.readFile("utf8"));
-    return ack?.ok === true && ack?.sourceSignature === sourceSignature;
+    const deliveryState = normalizeString(ack?.deliveryState).toLowerCase();
+    return ack?.sourceSignature === sourceSignature && (
+      ack?.ok === true ||
+      ["claimed", "delivered", "uncertain"].includes(deliveryState)
+    );
   } catch (error) {
     if (error && typeof error === "object" && error.code === "ENOENT") {
       return false;
@@ -310,6 +316,8 @@ async function flushJobOutbox({ job, paths, config, sendText, sendMedia }) {
     let delivered = 0;
     for (const fileName of messageFiles) {
       let sourceSignature = "";
+      // 标记本次源文件是否已在发送前持久化 claim。
+      let deliveryClaimed = false;
       let messageHandle;
       try {
         const messagePath = resolveFileHandlePath(directoryHandles.jobHandle, fileName);
@@ -320,7 +328,7 @@ async function flushJobOutbox({ job, paths, config, sendText, sendMedia }) {
         messageHandle = undefined;
         sourceSignature = buildOutboxSourceSignature(sourceStat, raw);
         if (
-          await hasSuccessfulAck(directoryHandles.ackHandle, fileName, sourceSignature)
+          await hasTerminalAck(directoryHandles.ackHandle, fileName, sourceSignature)
         ) {
           continue;
         }
@@ -333,6 +341,32 @@ async function flushJobOutbox({ job, paths, config, sendText, sendMedia }) {
           throw new Error(`job ${job.jobId} has no resolvable notify target`);
         }
 
+        // mediaUrl 仅在严格校验 /workspace/ 引用后解析为宿主路径。
+        let mediaUrl = "";
+        if (type === "media") {
+          const mediaRef = normalizeString(payload?.mediaUrl);
+          if (!mediaRef.startsWith("/workspace/")) {
+            throw new Error(`outbox mediaUrl must start with /workspace/: ${fileName}`);
+          }
+          mediaUrl = resolveHostPathFromContainerPath({
+            containerPath: mediaRef,
+            workspaceDir: paths.workspaceDir,
+            exportsDir: paths.exportsDir,
+            importsDir: paths.importsDir,
+          });
+        } else if (type !== "text") {
+          throw new Error(`unsupported outbox message type: ${type || "unknown"}`);
+        }
+
+        await writeAckFile(directoryHandles.ackHandle, fileName, {
+          ok: null,
+          deliveryState: "claimed",
+          claimedAt: new Date().toISOString(),
+          sourceSignature,
+          fileName,
+        });
+        deliveryClaimed = true;
+
         if (type === "text") {
           await sendText({
             cfg: config,
@@ -340,19 +374,7 @@ async function flushJobOutbox({ job, paths, config, sendText, sendMedia }) {
             text: String(payload?.text ?? ""),
             accountId,
           });
-        } else if (type === "media") {
-          const mediaRef = normalizeString(payload?.mediaUrl);
-          if (!mediaRef) {
-            throw new Error(`outbox media message is missing mediaUrl: ${fileName}`);
-          }
-          const mediaUrl = mediaRef.startsWith("/workspace/")
-            ? resolveHostPathFromContainerPath({
-                containerPath: mediaRef,
-                workspaceDir: paths.workspaceDir,
-                exportsDir: paths.exportsDir,
-                importsDir: paths.importsDir,
-              })
-            : mediaRef;
+        } else {
           await sendMedia({
             cfg: config,
             to,
@@ -361,12 +383,11 @@ async function flushJobOutbox({ job, paths, config, sendText, sendMedia }) {
             mediaLocalRoots: [paths.workspaceDir, paths.exportsDir, paths.importsDir],
             accountId,
           });
-        } else {
-          throw new Error(`unsupported outbox message type: ${type || "unknown"}`);
         }
 
         await writeAckFile(directoryHandles.ackHandle, fileName, {
           ok: true,
+          deliveryState: "delivered",
           deliveredAt: new Date().toISOString(),
           sourceSignature,
           fileName,
@@ -382,6 +403,7 @@ async function flushJobOutbox({ job, paths, config, sendText, sendMedia }) {
         });
         await writeAckFile(directoryHandles.ackHandle, fileName, {
           ok: false,
+          deliveryState: deliveryClaimed ? "uncertain" : "rejected",
           deliveredAt: new Date().toISOString(),
           sourceSignature: sourceSignature || null,
           fileName,
@@ -482,21 +504,17 @@ export async function runSchedulerTick({
           continue;
         }
 
-        // 一次性任务必须先持久化尝试标记，再触发发送或 sandbox 副作用。
+        // 所有任务先推进本次调度点并持久化 claim，再触发发送或 sandbox 副作用。
         const updatedAt = effectiveNow.toISOString();
         const oneTime = Boolean(normalizeString(currentJob.runAt));
-        const executionJob = oneTime
-          ? {
-              ...currentJob,
-              enabled: false,
-              nextRunAt: null,
-              updatedAt,
-              lastAttemptAt: updatedAt,
-            }
-          : currentJob;
-        if (oneTime) {
-          await saveJob(executionJob, { config });
-        }
+        const executionJob = {
+          ...currentJob,
+          enabled: oneTime ? false : currentJob.enabled,
+          nextRunAt: oneTime ? null : computeNextRunAt(currentJob, effectiveNow),
+          updatedAt,
+          lastAttemptAt: updatedAt,
+        };
+        await saveJob(executionJob, { config });
 
         const paths = resolveJobRuntimePaths({ config, agentId: executionJob.agentId });
         // 默认没有 outbox 发送，只有脚本任务会刷新该目录。
@@ -546,10 +564,10 @@ export async function runSchedulerTick({
         await saveJob(
           {
             ...executionJob,
-            enabled: oneTime ? false : executionJob.enabled,
+            enabled: executionJob.enabled,
             updatedAt,
             lastRunAt: updatedAt,
-            nextRunAt: oneTime ? null : computeNextRunAt(executionJob, effectiveNow),
+            nextRunAt: executionJob.nextRunAt,
             lastExitCode: runResult.exitCode,
             lastError: runResult.error || null,
           },

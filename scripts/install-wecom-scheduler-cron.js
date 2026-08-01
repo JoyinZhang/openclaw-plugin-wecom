@@ -56,9 +56,6 @@ async function main() {
     nodeBin: args.nodeBin || process.execPath || "/usr/bin/node",
     configPath: args.configPath || undefined,
     logPath: args.logPath || undefined,
-    readCrontab: args.dryRun
-      ? async () => ""
-      : undefined,
     writeCrontab: args.dryRun
       ? async () => {}
       : undefined,

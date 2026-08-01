@@ -160,6 +160,70 @@ describe("scheduler tick", () => {
     assert.equal(ack.ok, true);
   });
 
+  it("rejects remote and host-absolute outbox media references", async () => {
+    await createJob(
+      {
+        jobId: "local-media-only",
+        schedule: "0 9 * * *",
+        script: "#!/bin/sh\ntrue\n",
+        notifyOn: [],
+      },
+      {
+        agentId: "wecom-dm-01241",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T08:45:00+08:00"),
+      },
+    );
+
+    // 记录是否有不受信任媒体引用越过 scheduler 边界。
+    const sentMedia = [];
+    const summary = await runSchedulerTick({
+      config,
+      now: new Date("2026-05-28T09:00:00+08:00"),
+      async runJob({ job, paths }) {
+        // 两类危险引用分别覆盖 SSRF 和宿主绝对路径读取。
+        const outboxDirectory = path.join(paths.exportsDir, "outbox", job.jobId);
+        await mkdir(outboxDirectory, { recursive: true });
+        await writeFile(
+          path.join(outboxDirectory, "001.json"),
+          `${JSON.stringify({ type: "media", mediaUrl: "http://127.0.0.1/internal" })}\n`,
+          "utf8",
+        );
+        await writeFile(
+          path.join(outboxDirectory, "002.json"),
+          `${JSON.stringify({ type: "media", mediaUrl: "/etc/passwd" })}\n`,
+          "utf8",
+        );
+        return { exitCode: 0 };
+      },
+      async sendText() {
+        throw new Error("sendText should not be called");
+      },
+      async sendMedia(payload) {
+        sentMedia.push(payload);
+        return { messageId: "unsafe" };
+      },
+    });
+
+    assert.equal(summary.outboxDelivered, 0);
+    assert.deepEqual(sentMedia, []);
+    // 两个安全拒绝结果均应落盘，便于排查未进入发送阶段的原因。
+    const ackDirectory = path.join(
+      tempRoot,
+      "exports",
+      "wecom-dm-01241",
+      "outbox",
+      "local-media-only",
+      "acks",
+    );
+    for (const fileName of ["001.json", "002.json"]) {
+      const ack = JSON.parse(await readFile(path.join(ackDirectory, fileName), "utf8"));
+      assert.equal(ack.ok, false);
+      assert.match(ack.error, /\/workspace\//);
+    }
+  });
+
   it("does not replay an unchanged acknowledged outbox message", async () => {
     await createJob(
       {
@@ -211,6 +275,73 @@ describe("scheduler tick", () => {
     assert.equal(first.outboxDelivered, 1);
     assert.equal(second.outboxDelivered, 0);
     assert.equal(sentTexts.length, 1);
+  });
+
+  it("does not retry an outbox delivery with an uncertain result", async () => {
+    await createJob(
+      {
+        jobId: "uncertain-delivery",
+        schedule: "0 9 * * *",
+        script: "#!/bin/sh\ntrue\n",
+        notifyOn: [],
+      },
+      {
+        agentId: "wecom-dm-01241",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T08:45:00+08:00"),
+      },
+    );
+
+    // 首次 runner 创建一次消息，后续 occurrence 不重写源文件。
+    let runCount = 0;
+    // sendText 调用次数用于证明不确定结果不会自动重发。
+    let sendCount = 0;
+    // sendText 内观察到的 durable claim 状态。
+    const observedClaimStates = [];
+    const runTick = (now) =>
+      runSchedulerTick({
+        config,
+        now,
+        async runJob({ job, paths }) {
+          runCount += 1;
+          if (runCount === 1) {
+            const outboxDirectory = path.join(paths.exportsDir, "outbox", job.jobId);
+            await mkdir(outboxDirectory, { recursive: true });
+            await writeFile(
+              path.join(outboxDirectory, "001.json"),
+              `${JSON.stringify({ type: "text", text: "可能已送达" })}\n`,
+              "utf8",
+            );
+          }
+          return { exitCode: 0 };
+        },
+        async sendText() {
+          sendCount += 1;
+          const ackPath = path.join(
+            tempRoot,
+            "exports",
+            "wecom-dm-01241",
+            "outbox",
+            "uncertain-delivery",
+            "acks",
+            "001.json",
+          );
+          const claim = JSON.parse(await readFile(ackPath, "utf8"));
+          observedClaimStates.push(claim.deliveryState);
+          throw new Error("delivery result unknown");
+        },
+        async sendMedia() {
+          throw new Error("sendMedia should not be called");
+        },
+      });
+
+    await runTick(new Date("2026-05-28T09:00:00+08:00"));
+    const second = await runTick(new Date("2026-05-29T09:00:00+08:00"));
+
+    assert.equal(sendCount, 1);
+    assert.deepEqual(observedClaimStates, ["claimed"]);
+    assert.equal(second.outboxDelivered, 0);
   });
 
   it("delivers a rewritten outbox file even when its name is unchanged", async () => {
@@ -353,6 +484,43 @@ describe("scheduler tick", () => {
     assert.equal(summary.outboxDelivered, 0);
     assert.equal(sendCount, 0);
     await assert.rejects(readFile(path.join(outsideAcks, "001.json"), "utf8"), /ENOENT/);
+  });
+
+  it("persists a recurring claim before sending", async () => {
+    await createJob(
+      {
+        jobId: "claimed-recurring",
+        schedule: "0 9 * * *",
+        message: "先推进再发送",
+        notifyOn: [],
+      },
+      {
+        agentId: "wecom-dm-01241",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T08:45:00+08:00"),
+      },
+    );
+
+    // sendText 内读取到的记录代表外部副作用发生前已持久化的 claim。
+    let observedBeforeSend;
+    await runSchedulerTick({
+      config,
+      now: new Date("2026-05-28T09:00:00+08:00"),
+      async runJob() {
+        throw new Error("runJob should not be called");
+      },
+      async sendText() {
+        [observedBeforeSend] = await listJobs({ agentId: "wecom-dm-01241", config });
+        return { messageId: "claimed-recurring" };
+      },
+      async sendMedia() {
+        throw new Error("sendMedia should not be called");
+      },
+    });
+
+    assert.equal(observedBeforeSend.lastAttemptAt, "2026-05-28T01:00:00.000Z");
+    assert.equal(observedBeforeSend.nextRunAt, "2026-05-29T01:00:00.000Z");
   });
 
   it("sends a one-time message directly and disables it after the first attempt", async () => {

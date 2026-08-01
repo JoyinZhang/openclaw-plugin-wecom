@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { access, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
 import { describe, it } from "node:test";
 import {
   buildSchedulerCronLine,
@@ -6,6 +11,9 @@ import {
   schedulerCronTesting,
   upsertManagedCronBlock,
 } from "../wecom/scheduler-cron.js";
+
+// 用于执行真实 CLI 进程，验证 dry-run 的读写边界。
+const execFileAsync = promisify(execFile);
 
 describe("scheduler cron helpers", () => {
   it("builds a managed cron line for the host tick script", () => {
@@ -72,5 +80,56 @@ describe("scheduler cron helpers", () => {
       schedulerCronTesting.shellQuoteSingle("/tmp/it's"),
       "'/tmp/it'\"'\"'s'",
     );
+  });
+
+  it("dry-run previews the existing crontab without writing it", async () => {
+    // 隔离 fake crontab、写入标记和测试产物。
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "scheduler-cron-cli-"));
+    // 将 fake crontab 放在 PATH 最前面，避免读取或修改测试机真实 crontab。
+    const fakeBinDir = path.join(tempDir, "bin");
+    // fake crontab 可执行文件路径。
+    const fakeCrontabPath = path.join(fakeBinDir, "crontab");
+    // 非 dry-run 写入时由 fake crontab 创建的检测标记。
+    const writeMarkerPath = path.join(tempDir, "write-attempted");
+    // 代表安装前已经存在且必须保留的其他定时任务。
+    const existingCrontab = "0 6 * * * /usr/local/bin/backup";
+    // fake crontab：-l 返回现有任务，其他调用记录写入尝试。
+    const fakeCrontabScript = [
+      "#!/bin/sh",
+      "if [ \"$1\" = \"-l\" ]; then",
+      "  printf '%s\\n' \"$TEST_EXISTING_CRONTAB\"",
+      "  exit 0",
+      "fi",
+      ": > \"$CRON_WRITE_MARKER\"",
+    ].join("\n");
+
+    await mkdir(fakeBinDir);
+    await writeFile(fakeCrontabPath, fakeCrontabScript, "utf8");
+    await chmod(fakeCrontabPath, 0o755);
+
+    try {
+      // 执行真实安装 CLI，覆盖参数解析和默认 crontab 读取路径。
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [path.resolve("scripts/install-wecom-scheduler-cron.js"), "--dry-run", "--repo-dir", "/data/hyk-openclaw/openclaw-plugin-wecom"],
+        {
+          env: {
+            ...process.env,
+            PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+            TEST_EXISTING_CRONTAB: existingCrontab,
+            CRON_WRITE_MARKER: writeMarkerPath,
+          },
+        },
+      );
+      // CLI 返回的结构化预览结果。
+      const result = JSON.parse(stdout);
+
+      assert.equal(result.currentCrontab, `${existingCrontab}\n`);
+      assert.match(result.updatedCrontab, /0 6 \* \* \* \/usr\/local\/bin\/backup/);
+      assert.match(result.updatedCrontab, /# BEGIN OPENCLAW_WECOM_SCHEDULER/);
+      await assert.rejects(access(writeMarkerPath), { code: "ENOENT" });
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

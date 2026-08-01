@@ -100,6 +100,53 @@ describe("scheduler store", () => {
     assert.equal(jobs[0].message, "每天九点提醒我查看日报");
   });
 
+  it("keeps job JSON readable while replacing state", async () => {
+    // 创建一个可重复保存的真实任务记录。
+    const created = await createJob(
+      { jobId: "atomic-state", schedule: "0 9 * * *", message: "atomic" },
+      {
+        agentId: "wecom-dm-01241",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T01:45:00+08:00"),
+      },
+    );
+    // 直接读取任务文件，模拟未持有任务锁的 list/get 读者。
+    const jobFilePath = path.join(
+      tempRoot,
+      "scheduler",
+      "jobs",
+      "wecom-dm-01241",
+      "atomic-state.json",
+    );
+    // 大字段放大 truncate 与写完之间的窗口，使旧实现稳定暴露半写 JSON。
+    const largeError = "x".repeat(8 * 1024 * 1024);
+    // 收集读者看到的解析错误。
+    const parseErrors = [];
+    // 控制并发读循环生命周期。
+    let keepReading = true;
+    // 并发读者持续验证每个可见版本都是完整 JSON。
+    const readerPromise = (async () => {
+      while (keepReading) {
+        try {
+          JSON.parse(await readFile(jobFilePath, "utf8"));
+        } catch (error) {
+          parseErrors.push(error);
+          break;
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    })();
+
+    for (let index = 0; index < 12; index += 1) {
+      await saveJob({ ...created, lastError: `${index}:${largeError}` }, { config });
+    }
+    keepReading = false;
+    await readerPromise;
+
+    assert.deepEqual(parseErrors, []);
+  });
+
   it("writes a one-time script only inside the current agent exports directory", async () => {
     const script = "#!/bin/sh\nprintf '%s\\n' done\n";
     const runAt = "2026-08-01T10:00:00+08:00";
@@ -128,6 +175,8 @@ describe("scheduler store", () => {
       "run.sh",
     );
     const scriptStat = await stat(scriptPath);
+    // jobs 父目录只允许 sandbox 穿越，不允许列举或替换兄弟任务。
+    const jobsDirectoryStat = await stat(path.dirname(path.dirname(scriptPath)));
     assert.equal(created.kind, "script");
     assert.equal(created.entry, "/workspace/exports/jobs/once-report/run.sh");
     assert.equal(created.runAt, new Date(runAt).toISOString());
@@ -135,6 +184,7 @@ describe("scheduler store", () => {
     assert.deepEqual(created.notifyOn, []);
     assert.equal(await readFile(scriptPath, "utf8"), script);
     assert.equal(scriptStat.mode & 0o777, 0o700);
+    assert.equal(jobsDirectoryStat.mode & 0o777, 0o711);
     if (typeof process.getuid === "function") {
       assert.equal(scriptStat.uid, process.getuid());
       assert.equal(scriptStat.gid, process.getgid());

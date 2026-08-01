@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { logger } from "../logger.js";
 import { acquireFileLock, releaseFileLock } from "./scheduler-lock.js";
@@ -25,6 +25,8 @@ const MAX_SCRIPT_BYTES = 64 * 1024;
 const DIRECTORY_OPEN_FLAGS = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
 // 创建临时脚本时要求文件不存在且禁止跟随符号链接。
 const SCRIPT_CREATE_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
+// 创建任务 JSON 临时文件时要求文件不存在且禁止跟随符号链接。
+const JSON_CREATE_FLAGS = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
 
 function normalizeString(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -259,9 +261,39 @@ async function withJobMutationLock({ config, agentId, jobId }, operation) {
   }
 }
 
+/**
+ * 将任务 JSON 持久化为完整的原子版本。
+ * 依赖同目录临时文件、文件/目录 fsync 与 rename；无锁读者不会看到截断内容。
+ */
 async function writeJsonFile(filePath, payload) {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  // 任务目录固定在 schedulerRoot/Agent 下。
+  const directoryPath = path.dirname(filePath);
+  await mkdir(directoryPath, { recursive: true });
+  // 目录句柄锚定目标和临时文件，避免父目录在写入期间被替换。
+  const directoryHandle = await open(directoryPath, DIRECTORY_OPEN_FLAGS);
+  // 固定目标文件名来自已校验的 jobId。
+  const fileName = path.basename(filePath);
+  // 随机临时文件名避免异常进程或并发保存相互覆盖。
+  const tempName = `.${fileName}.${process.pid}.${randomUUID()}.tmp`;
+  // 临时文件与目标均通过已打开目录句柄解析。
+  const tempPath = resolveFileHandlePath(directoryHandle, tempName);
+  const targetPath = resolveFileHandlePath(directoryHandle, fileName);
+  let tempHandle;
+  try {
+    tempHandle = await open(tempPath, JSON_CREATE_FLAGS, 0o600);
+    await tempHandle.writeFile(`${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    await tempHandle.sync();
+    await tempHandle.close();
+    tempHandle = undefined;
+    await rename(tempPath, targetPath);
+    await directoryHandle.sync();
+  } finally {
+    if (tempHandle) {
+      await tempHandle.close();
+    }
+    await rm(tempPath, { force: true });
+    await directoryHandle.close();
+  }
 }
 
 async function readJsonFile(filePath) {
@@ -490,6 +522,8 @@ async function writeJobScript({ config, agentId, jobId, script }) {
     await writeScriptAtomically({ jobHandle, script, owner });
     await jobHandle.chown(owner.uid, owner.gid);
     await jobHandle.chmod(0o700);
+    // jobs 父目录由 Gateway 管理，仅开放 sandbox 穿越到自身任务目录。
+    await jobsHandle.chmod(0o711);
     completed = true;
   } finally {
     if (jobHandle) {
@@ -499,7 +533,7 @@ async function writeJobScript({ config, agentId, jobId, script }) {
       await jobHandle.close();
     }
     if (jobsHandle) {
-      if (jobsMetadata) {
+      if (!completed && jobsMetadata) {
         await restoreDirectoryMetadata(jobsHandle, jobsMetadata);
       }
       await jobsHandle.close();

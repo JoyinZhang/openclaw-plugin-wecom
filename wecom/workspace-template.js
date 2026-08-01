@@ -58,7 +58,10 @@ const AGENT_WORKSPACE_CONTAINER_PATH = "/workspace";
 const AGENT_SKILLS_CONTAINER_PATH = "/workspace/skills";
 const AGENT_EXPORTS_CONTAINER_PATH = "/workspace/exports";
 const AGENT_IMPORTS_CONTAINER_PATH = "/workspace/imports";
+// 企微动态 Agent 必须显式放行的共享工具名称。
 const WECOM_MCP_TOOL_NAME = "wecom_mcp";
+const SCHEDULE_JOB_TOOL_NAME = "schedule_job";
+const WECOM_AGENT_TOOL_NAMES = [WECOM_MCP_TOOL_NAME, SCHEDULE_JOB_TOOL_NAME];
 
 function parseOwnershipId(value, fallback) {
   const parsed = Number.parseInt(String(value ?? "").trim(), 10);
@@ -292,9 +295,12 @@ export function ensureWeComMcpToolAllowlist(cfg, agentId) {
     entry.tools.alsoAllow = [];
     changed = true;
   }
-  if (!entry.tools.alsoAllow.includes(WECOM_MCP_TOOL_NAME)) {
-    entry.tools.alsoAllow.push(WECOM_MCP_TOOL_NAME);
-    changed = true;
+  // 同步宿主工具策略，避免受限 profile 隐藏共享工具。
+  for (const toolName of WECOM_AGENT_TOOL_NAMES) {
+    if (!entry.tools.alsoAllow.includes(toolName)) {
+      entry.tools.alsoAllow.push(toolName);
+      changed = true;
+    }
   }
 
   if (!entry.tools.sandbox || typeof entry.tools.sandbox !== "object" || Array.isArray(entry.tools.sandbox)) {
@@ -309,9 +315,12 @@ export function ensureWeComMcpToolAllowlist(cfg, agentId) {
     entry.tools.sandbox.tools.alsoAllow = [];
     changed = true;
   }
-  if (!entry.tools.sandbox.tools.alsoAllow.includes(WECOM_MCP_TOOL_NAME)) {
-    entry.tools.sandbox.tools.alsoAllow.push(WECOM_MCP_TOOL_NAME);
-    changed = true;
+  // 同步 sandbox 工具策略，确保 Agent 在隔离容器中仍能调用共享工具。
+  for (const toolName of WECOM_AGENT_TOOL_NAMES) {
+    if (!entry.tools.sandbox.tools.alsoAllow.includes(toolName)) {
+      entry.tools.sandbox.tools.alsoAllow.push(toolName);
+      changed = true;
+    }
   }
 
   return changed;
@@ -820,18 +829,11 @@ function isDynamicWecomAgentId(agentId) {
  */
 export function reconcileAgentHeartbeatConfig(cfg) {
   const agentEntries = Array.isArray(cfg?.agents?.list) ? cfg.agents.list : [];
-  let mainChanged = false;
+  const mainChanged = false;
   const updatedAgentIds = [];
 
   for (const entry of agentEntries) {
     const normalizedId = String(entry?.id ?? "").trim().toLowerCase();
-    if (normalizedId === "main") {
-      if (entry.heartbeat == null || isEmptyHeartbeat(entry.heartbeat)) {
-        entry.heartbeat = { every: "0m" };
-        mainChanged = true;
-      }
-      continue;
-    }
     if (isDynamicWecomAgentId(normalizedId) && isEmptyHeartbeat(entry?.heartbeat)) {
       delete entry.heartbeat;
       updatedAgentIds.push(normalizedId);
@@ -867,21 +869,11 @@ export function upsertAgentIdOnlyEntry(cfg, agentId, baseAgentId) {
   let changed = false;
   const nextList = [...currentList];
 
-  // 首次创建列表时显式禁用 main 心跳，避免 OpenClaw 自动恢复默认 30 分钟心跳。
-  // 新增动态 Agent 时也补齐缺失的 main 禁用配置，但保留非空自定义 heartbeat。
+  // 首次创建列表时只补 main 条目，不改变其继承的 heartbeat 行为。
   if (nextList.length === 0) {
-    nextList.push({ id: "main", heartbeat: { every: "0m" } });
+    nextList.push({ id: "main" });
     existingIds.add("main");
     changed = true;
-  } else if (!existingIds.has(normalizedId)) {
-    // main 条目仅在创建新动态 Agent 时补齐，避免无关的既有条目更新产生配置写入。
-    const mainEntry = nextList.find(
-      (entry) => String(entry?.id ?? "").trim().toLowerCase() === "main",
-    );
-    if (mainEntry && (mainEntry.heartbeat == null || isEmptyHeartbeat(mainEntry.heartbeat))) {
-      mainEntry.heartbeat = { every: "0m" };
-      changed = true;
-    }
   }
 
   if (!existingIds.has(normalizedId)) {

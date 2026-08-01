@@ -24,18 +24,18 @@ describe("upsertAgentIdOnlyEntry", () => {
 
     assert.equal(changed, true);
     assert.deepEqual(cfg.agents.list, [
-      { id: "main", heartbeat: { every: "0m" } },
+      { id: "main" },
       { id: "wecom-dm-lirui" },
     ]);
   });
 
-  it("explicitly disables main heartbeat when creating agents.list", () => {
+  it("preserves the implicit main heartbeat when creating agents.list", () => {
     const cfg = {};
     const changed = upsertAgentIdOnlyEntry(cfg, "wecom-dm-lirui");
 
     assert.equal(changed, true);
     assert.deepEqual(cfg.agents.list, [
-      { id: "main", heartbeat: { every: "0m" } },
+      { id: "main" },
       { id: "wecom-dm-lirui" },
     ]);
   });
@@ -56,11 +56,11 @@ describe("upsertAgentIdOnlyEntry", () => {
 
     assert.deepEqual(result, {
       changed: true,
-      mainChanged: true,
+      mainChanged: false,
       updatedAgentIds: ["wecom-dm-empty"],
     });
     assert.deepEqual(cfg.agents.list, [
-      { id: "main", heartbeat: { every: "0m" } },
+      { id: "main", heartbeat: {} },
       { id: "wecom-dm-empty" },
       { id: "wecom-dm-custom", heartbeat: { every: "5m" } },
     ]);
@@ -183,7 +183,7 @@ describe("upsertAgentIdOnlyEntry", () => {
 });
 
 describe("wecom mcp agent tool allowlist", () => {
-  it("adds wecom_mcp to host and sandbox allowlists for wecom dynamic agents", () => {
+  it("adds WeCom tools to host and sandbox allowlists for dynamic agents", () => {
     const cfg = {
       agents: {
         list: [
@@ -204,9 +204,9 @@ describe("wecom mcp agent tool allowlist", () => {
     assert.equal(changed, true);
     const entry = cfg.agents.list[1];
     assert.deepEqual(entry.tools.allow, ["web-search"]);
-    assert.deepEqual(entry.tools.alsoAllow, ["wecom_mcp"]);
+    assert.deepEqual(entry.tools.alsoAllow, ["wecom_mcp", "schedule_job"]);
     assert.deepEqual(entry.tools.sandbox.tools.allow, ["read"]);
-    assert.deepEqual(entry.tools.sandbox.tools.alsoAllow, ["wecom_mcp"]);
+    assert.deepEqual(entry.tools.sandbox.tools.alsoAllow, ["wecom_mcp", "schedule_job"]);
   });
 
   it("skips main and non-wecom agents", () => {
