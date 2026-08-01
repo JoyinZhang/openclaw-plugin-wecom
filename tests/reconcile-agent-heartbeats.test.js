@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -32,6 +32,7 @@ describe("reconcile-agent-heartbeats script", () => {
       },
     };
     await writeFile(configPath, `${JSON.stringify(original, null, 2)}\n`, "utf8");
+    await chmod(configPath, 0o600);
 
     const dryRun = spawnSync(
       process.execPath,
@@ -56,5 +57,7 @@ describe("reconcile-agent-heartbeats script", () => {
         { id: "wecom-dm-custom", heartbeat: { every: "5m" } },
       ],
     );
+    // 原子替换后必须保留包含凭据的配置文件权限。
+    assert.equal((await stat(configPath)).mode & 0o777, 0o600);
   });
 });

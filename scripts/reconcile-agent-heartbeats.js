@@ -1,5 +1,14 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  chownSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { reconcileAgentHeartbeatConfig } from "../wecom/workspace-template.js";
@@ -39,9 +48,26 @@ function printHelp() {
 
 /** 在原配置同目录写临时文件并原子替换，避免部分 JSON 覆盖生产配置。 */
 function writeJsonAtomic(filePath, data) {
+  // 原配置元数据用于保留凭据文件的权限和属主。
+  const sourceStat = statSync(filePath);
+  const sourceMode = sourceStat.mode & 0o7777;
   const temporaryPath = join(dirname(filePath), `.openclaw-heartbeat-${process.pid}-${Date.now()}.tmp`);
-  writeFileSync(temporaryPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-  renameSync(temporaryPath, filePath);
+  try {
+    writeFileSync(temporaryPath, `${JSON.stringify(data, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: sourceMode,
+    });
+    // 临时文件默认属于当前进程，仅在不同时恢复原属主。
+    const temporaryStat = statSync(temporaryPath);
+    if (temporaryStat.uid !== sourceStat.uid || temporaryStat.gid !== sourceStat.gid) {
+      chownSync(temporaryPath, sourceStat.uid, sourceStat.gid);
+    }
+    chmodSync(temporaryPath, sourceMode);
+    renameSync(temporaryPath, filePath);
+  } catch (error) {
+    rmSync(temporaryPath, { force: true });
+    throw error;
+  }
 }
 
 /** 执行一次精确 heartbeat 迁移；dry-run 不产生文件写入。 */
