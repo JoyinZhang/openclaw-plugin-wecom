@@ -65,6 +65,8 @@ import {
 import { ensureDynamicAgentListed, resolveAgentExportsDirLocal, resolveAgentImportsDirLocal } from "./workspace-template.js";
 import { listAccountIds, resolveAccount } from "./accounts.js";
 import { loadWelcomeMessagesFromFile } from "./welcome-messages-file.js";
+import { tryHandleSchedulerFastPath } from "./scheduler-fast-path.js";
+import { appendSchedulerFastPathTurn } from "./scheduler-fast-path-transcript.js";
 
 const DEFAULT_AGENT_ID = "main";
 const DEFAULT_STATE_DIRNAME = ".openclaw";
@@ -1562,6 +1564,62 @@ async function processWsMessage({
     return;
   }
 
+  // 入站上下文和 store 路径同时供快速路径 transcript 与普通 Agent 路径复用。
+  const { ctxPayload, storePath } = buildInboundContext({
+    runtime,
+    config,
+    account,
+    frame,
+    body,
+    text,
+    mediaList,
+    route,
+    senderId,
+    chatId,
+    isGroupChat,
+  });
+  ctxPayload.CommandAuthorized = commandAuthorized;
+
+  // 快速路径必须在 stream state 和思考占位之前完成，命中后不触发模型。
+  const fastPathResult = await tryHandleSchedulerFastPath({
+    accountConfig: account.config,
+    config,
+    senderId,
+    accountId: account.accountId,
+    agentId: route.agentId,
+    messageId,
+    text,
+    now: new Date(perfStartedAt),
+    isGroupChat,
+    mediaCount: mediaList.length,
+    sendReply: async (replyText) => {
+      await sendWsReply({
+        wsClient,
+        frame,
+        streamId: generateReqId("scheduler-fast-path"),
+        text: replyText,
+        finish: true,
+        accountId: account.accountId,
+      });
+    },
+    appendTranscript: async (replyText) => {
+      await appendSchedulerFastPathTurn({
+        core,
+        config,
+        route,
+        ctxPayload,
+        storePath,
+        userText: text,
+        assistantText: replyText,
+        now: Date.now(),
+      });
+    },
+    logPerf,
+  });
+  if (fastPathResult.status !== "not_matched") {
+    return;
+  }
+
   const streamId = reqIdStore?.getSync(chatId) ?? generateReqId("stream");
   if (reqIdStore) reqIdStore.set(chatId, streamId);
   const state = {
@@ -1955,20 +2013,6 @@ async function processWsMessage({
   scheduleKeepalive();
   scheduleRotation();
 
-  const { ctxPayload, storePath } = buildInboundContext({
-    runtime,
-    config,
-    account,
-    frame,
-    body,
-    text,
-    mediaList,
-    route,
-    senderId,
-    chatId,
-    isGroupChat,
-  });
-  ctxPayload.CommandAuthorized = commandAuthorized;
   setSessionChatInfo(ctxPayload.SessionKey ?? route.sessionKey, {
     chatId,
     chatType: isGroupChat ? "group" : "single",

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -116,6 +116,28 @@ async function eventually(assertion, { timeoutMs = 2_000, intervalMs = 20 } = {}
     }
   }
   throw lastError ?? new Error("condition not met in time");
+}
+
+/**
+ * 读取指定 Agent 的全部 scheduler 任务。
+ * 依赖测试隔离的 schedulerRoot；目录不存在时视为零任务。
+ */
+async function readSchedulerJobs(schedulerRoot, agentId) {
+  // Agent 任务目录用于验证路由归属没有被用户文本覆盖。
+  const jobsDir = path.join(schedulerRoot, "jobs", agentId);
+  // JSON 文件名列表用于稳定读取所有落盘任务。
+  let filenames;
+  try {
+    filenames = (await readdir(jobsDir)).filter((name) => name.endsWith(".json"));
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+  return await Promise.all(
+    filenames.map(async (filename) => JSON.parse(await readFile(path.join(jobsDir, filename), "utf8"))),
+  );
 }
 
 function createWecomConfig(overrides = {}) {
@@ -599,6 +621,224 @@ describe("WS e2e", () => {
     } finally {
       await harness.stop();
       await api.close();
+    }
+  });
+
+  it("handles an allowed one-time reminder without Agent dispatch or thinking frames", async () => {
+    // 调度根目录隔离本测试创建的真实任务文件。
+    const schedulerRoot = path.join(tempDir, "scheduler-fast-path");
+    // 路由 Agent 用于验证任务不会落到默认或用户指定目录。
+    const routeAgentId = "wecom-dm-lirui";
+    // 固定路由确保 session 和任务属于同一动态 Agent。
+    const resolveAgentRoute = ({ peer }) => ({
+      agentId: routeAgentId,
+      sessionKey: `agent:${routeAgentId}:wecom:${peer.kind}:${peer.id}`,
+    });
+    // 开启思考消息以证明快速路径在其之前返回。
+    const harness = await startHarness({
+      configOverrides: {
+        sendThinkingMessage: true,
+        schedulerRoot,
+        schedulerFastPath: {
+          enabled: true,
+          allowUsers: ["lirui"],
+        },
+      },
+      resolveAgentRoute,
+    });
+    // 同一 frame 重放用于验证入站去重不会创建第二个任务。
+    const frame = createMessageFrame({
+      msgtype: "text",
+      text: { content: "明天上午10点提醒我开会" },
+    });
+
+    try {
+      harness.wsClient.emit("message", frame);
+      await eventually(async () => {
+        assert.equal(harness.wsClient.replyStreamCalls.length, 1);
+        assert.equal((await readSchedulerJobs(schedulerRoot, routeAgentId)).length, 1);
+      });
+
+      // 创建后的任务用于验证 message 类型和安全通知目标。
+      const [job] = await readSchedulerJobs(schedulerRoot, routeAgentId);
+      assert.equal(harness.runtime.ctxs.length, 0);
+      assert.equal(harness.wsClient.replyStreamCalls[0].finish, true);
+      assert.match(harness.wsClient.replyStreamCalls[0].content, /^已设置：/);
+      assert.equal(harness.wsClient.replyStreamCalls[0].content.includes("<think>"), false);
+      assert.equal(job.agentId, routeAgentId);
+      assert.equal(job.accountId, "default");
+      assert.equal(job.kind, "message");
+      assert.equal(job.message, "开会");
+      assert.equal(job.timezone, "Asia/Shanghai");
+      assert.equal(job.notifyTarget, "session-default");
+      assert.ok(Date.parse(job.runAt) > Date.now());
+
+      harness.wsClient.emit("message", frame);
+      await delay(50);
+      assert.equal(harness.wsClient.replyStreamCalls.length, 1);
+      assert.equal((await readSchedulerJobs(schedulerRoot, routeAgentId)).length, 1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("keeps recurring, group, and attachment reminders on the Agent path", async () => {
+    // 调度根目录用于证明所有不合格输入均未提前创建任务。
+    const schedulerRoot = path.join(tempDir, "scheduler-fast-path-fallback");
+    // 附件地址用于验证即使文本明确也不会绕过媒体处理。
+    const imageUrl = "https://example.com/reminder.png";
+    // 开启所有用户仅用于测试严格语义和消息类型准入。
+    const harness = await startHarness({
+      configOverrides: {
+        schedulerRoot,
+        schedulerFastPath: {
+          enabled: true,
+          allowUsers: ["*"],
+        },
+      },
+      downloadMap: new Map([[
+        imageUrl,
+        {
+          buffer: Buffer.from("reminder-image"),
+          filename: "reminder.png",
+        },
+      ]]),
+      replyPayloadFactory: () => ({ text: "Agent 已处理" }),
+    });
+
+    try {
+      // 循环语义必须交给 Agent 解析。
+      harness.wsClient.emit("message", createMessageFrame({
+        msgtype: "text",
+        text: { content: "每天上午10点提醒我开会" },
+      }));
+      // 群聊即使是一次性提醒也必须交给 Agent。
+      harness.wsClient.emit("message", createMessageFrame({
+        msgtype: "text",
+        chattype: "group",
+        chatid: "group-reminder",
+        text: { content: "明天上午10点提醒我开会" },
+      }));
+      // 携带附件的提醒必须保留媒体上下文并交给 Agent。
+      harness.wsClient.emit("message", createMessageFrame({
+        msgtype: "mixed",
+        mixed: {
+          msg_item: [
+            { msgtype: "text", text: { content: "明天上午10点提醒我看这张图" } },
+            { msgtype: "image", image: { url: imageUrl, aeskey: "image-aes" } },
+          ],
+        },
+      }));
+
+      await eventually(() => assert.equal(harness.runtime.ctxs.length, 3));
+      assert.equal(harness.wsClient.replyStreamCalls.filter((call) => call.finish).length, 3);
+      assert.equal((await readSchedulerJobs(schedulerRoot, "main")).length, 0);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("returns a deterministic error without Agent fallback when job creation fails", async () => {
+    // 文件占据 schedulerRoot 路径，使任务目录创建稳定失败。
+    const schedulerRoot = path.join(tempDir, "scheduler-root-file");
+    await writeFile(schedulerRoot, "not-a-directory", "utf8");
+    // 快速路径只对当前测试用户开启。
+    const harness = await startHarness({
+      configOverrides: {
+        schedulerRoot,
+        schedulerFastPath: {
+          enabled: true,
+          allowUsers: ["lirui"],
+        },
+      },
+    });
+
+    try {
+      harness.wsClient.emit("message", createMessageFrame({
+        msgtype: "text",
+        text: { content: "明天上午10点提醒我开会" },
+      }));
+
+      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 1));
+      assert.equal(harness.wsClient.replyStreamCalls[0].content, "定时任务创建失败，请稍后重试");
+      assert.equal(harness.wsClient.replyStreamCalls[0].finish, true);
+      assert.equal(harness.runtime.ctxs.length, 0);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("keeps a created job and skips Agent fallback when confirmation fails", async () => {
+    // 调度根目录用于验证企微发送失败不会回滚任务。
+    const schedulerRoot = path.join(tempDir, "scheduler-confirmation-failure");
+    // 快速路径只对当前测试用户开启。
+    const harness = await startHarness({
+      configOverrides: {
+        schedulerRoot,
+        schedulerFastPath: {
+          enabled: true,
+          allowUsers: ["lirui"],
+        },
+      },
+    });
+    // 回复尝试次数用于证明失败后没有思考消息或模型回复。
+    let replyAttempts = 0;
+    harness.wsClient.replyStream = async () => {
+      replyAttempts += 1;
+      throw new Error("reply unavailable");
+    };
+
+    try {
+      harness.wsClient.emit("message", createMessageFrame({
+        msgtype: "text",
+        text: { content: "明天上午10点提醒我开会" },
+      }));
+
+      await eventually(async () => {
+        assert.equal((await readSchedulerJobs(schedulerRoot, "main")).length, 1);
+        assert.equal(replyAttempts, 1);
+      });
+      await delay(50);
+      assert.equal(harness.runtime.ctxs.length, 0);
+      assert.equal(replyAttempts, 1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("keeps the job and confirmation when transcript persistence fails", async () => {
+    // 调度根目录用于验证 transcript 失败不影响已创建任务。
+    const schedulerRoot = path.join(tempDir, "scheduler-transcript-failure");
+    // 快速路径只对当前测试用户开启。
+    const harness = await startHarness({
+      configOverrides: {
+        schedulerRoot,
+        schedulerFastPath: {
+          enabled: true,
+          allowUsers: ["lirui"],
+        },
+      },
+    });
+    // 强制 transcript 的首个 SDK 前置调用失败。
+    harness.runtime.session.recordSessionMetaFromInbound = async () => {
+      throw new Error("session store unavailable");
+    };
+
+    try {
+      harness.wsClient.emit("message", createMessageFrame({
+        msgtype: "text",
+        text: { content: "明天上午10点提醒我开会" },
+      }));
+
+      await eventually(async () => {
+        assert.equal(harness.wsClient.replyStreamCalls.length, 1);
+        assert.equal((await readSchedulerJobs(schedulerRoot, "main")).length, 1);
+      });
+      assert.match(harness.wsClient.replyStreamCalls[0].content, /^已设置：/);
+      assert.equal(harness.wsClient.replyStreamCalls[0].finish, true);
+      assert.equal(harness.runtime.ctxs.length, 0);
+    } finally {
+      await harness.stop();
     }
   });
 
