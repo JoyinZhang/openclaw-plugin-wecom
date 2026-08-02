@@ -35,6 +35,21 @@
           "sendThinkingMessage": {
             "type": "boolean"
           },
+          "schedulerFastPath": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "allowUsers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "welcomeMessage": {
             "type": "string"
           },

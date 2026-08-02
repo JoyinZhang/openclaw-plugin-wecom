@@ -39,6 +39,10 @@ describe("RESERVED_KEYS — dictionary mode (issue #79)", () => {
           },
           commands: { enabled: true, allowlist: ["/new"] },
           dynamicAgents: { enabled: true },
+          schedulerFastPath: {
+            enabled: true,
+            allowUsers: ["00252"],
+          },
           dm: { createAgentOnFirstMessage: true },
           groupChat: { enabled: true },
           welcomeMessage: "hello",
@@ -53,6 +57,13 @@ describe("RESERVED_KEYS — dictionary mode (issue #79)", () => {
 
     const ids = listAccountIds(cfg);
     assert.deepEqual(ids, ["mybot"]);
+
+    // 解析后的账号必须继承频道级快速路径配置。
+    const account = resolveAccount(cfg, "mybot");
+    assert.deepEqual(account.config.schedulerFastPath, {
+      enabled: true,
+      allowUsers: ["00252"],
+    });
   });
 
   it("legacy config with network still works", () => {
