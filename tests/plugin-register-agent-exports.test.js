@@ -126,7 +126,7 @@ describe("plugin register agent exports reconcile", () => {
       agents: {
         list: [
           {
-            id: "wecom-dm-scheduled-user",
+            id: "wecom-dm-00252",
             workspace: join(stateDir, "workspace"),
           },
         ],
@@ -141,7 +141,7 @@ describe("plugin register agent exports reconcile", () => {
         notifyOn: [],
       },
       {
-        agentId: "wecom-dm-scheduled-user",
+        agentId: "wecom-dm-00252",
         accountId: "default",
         config,
         now: new Date(runAt.getTime() - 60_000),
@@ -155,7 +155,7 @@ describe("plugin register agent exports reconcile", () => {
 
     await service.start({ stateDir });
     await service.stop();
-    const [pendingJob] = await listJobs({ config, agentId: "wecom-dm-scheduled-user" });
+    const [pendingJob] = await listJobs({ config, agentId: "wecom-dm-00252" });
     assert.equal(pendingJob.enabled, true);
     assert.equal(pendingJob.lastAttemptAt, undefined);
 
@@ -174,14 +174,14 @@ describe("plugin register agent exports reconcile", () => {
 
     assert.deepEqual(sends, [
       {
-        chatId: "scheduled-user",
+        chatId: "00252",
         body: {
           msgtype: "markdown",
           markdown: { content: "Gateway 定时消息" },
         },
       },
     ]);
-    const [job] = await listJobs({ config, agentId: "wecom-dm-scheduled-user" });
+    const [job] = await listJobs({ config, agentId: "wecom-dm-00252" });
     assert.equal(job.enabled, false);
     assert.equal(job.lastExitCode, 0);
   });

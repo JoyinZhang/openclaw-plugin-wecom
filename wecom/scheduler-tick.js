@@ -50,7 +50,7 @@ function resolveDefaultNotifyTargetFromAgentId(agentId) {
 
   const dmMatch = normalized.match(/^wecom-(?:(.+?)-)?dm-(.+)$/);
   if (dmMatch?.[2]) {
-    return `wecom:${dmMatch[2]}`;
+    return `wecom:user:${dmMatch[2]}`;
   }
 
   const groupMatch = normalized.match(/^wecom-(?:(.+?)-)?group-(.+)$/);

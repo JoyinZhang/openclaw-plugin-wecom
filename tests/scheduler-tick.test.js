@@ -131,11 +131,11 @@ describe("scheduler tick", () => {
     assert.equal(summary.outboxDelivered, 2);
     assert.equal(runnerCalls.length, 1);
     assert.equal(sentTexts.length, 1);
-    assert.equal(sentTexts[0].to, "wecom:01241");
+    assert.equal(sentTexts[0].to, "wecom:user:01241");
     assert.equal(sentTexts[0].text, "日报已生成");
     assert.equal(sentTexts[0].accountId, "default");
     assert.equal(sentMedia.length, 1);
-    assert.equal(sentMedia[0].to, "wecom:01241");
+    assert.equal(sentMedia[0].to, "wecom:user:01241");
     assert.equal(sentMedia[0].text, "附件如下");
     assert.equal(
       sentMedia[0].mediaUrl,
@@ -563,7 +563,7 @@ describe("scheduler tick", () => {
     assert.equal(first.outboxDelivered, 0);
     assert.equal(runCount, 0);
     assert.equal(sentTexts.length, 1);
-    assert.equal(sentTexts[0].to, "wecom:01241");
+    assert.equal(sentTexts[0].to, "wecom:user:01241");
     assert.equal(sentTexts[0].text, "该开会了");
 
     const jobs = await listJobs({ config, agentId: "wecom-dm-01241" });
@@ -1011,7 +1011,7 @@ describe("scheduler tick", () => {
     assert.equal(summary.jobsRun, 1);
     assert.equal(summary.notificationsSent, 1);
     assert.equal(notifications.length, 1);
-    assert.equal(notifications[0].to, "wecom:01241");
+    assert.equal(notifications[0].to, "wecom:user:01241");
     assert.match(notifications[0].text, /任务 daily-report 执行失败/);
     assert.match(notifications[0].text, /boom/);
   });
@@ -1021,7 +1021,7 @@ describe("scheduler tick helpers", () => {
   it("derives default notify targets from dynamic agent ids", () => {
     assert.equal(
       schedulerTickTesting.resolveDefaultNotifyTargetFromAgentId("wecom-dm-01241"),
-      "wecom:01241",
+      "wecom:user:01241",
     );
     assert.equal(
       schedulerTickTesting.resolveDefaultNotifyTargetFromAgentId("wecom-group-wr12345"),
@@ -1032,7 +1032,7 @@ describe("scheduler tick helpers", () => {
         agentId: "wecom-dm-01241",
         notifyTarget: "wecom:another-user",
       }),
-      "wecom:01241",
+      "wecom:user:01241",
     );
     assert.equal(
       schedulerTickTesting.resolveDefaultNotifyTargetFromAgentId("main"),
