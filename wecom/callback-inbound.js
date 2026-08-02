@@ -11,6 +11,7 @@
 
 import path from "node:path";
 import { logger } from "../logger.js";
+import { buildAgentContextRuntimeConfig } from "./agent-context-runtime.js";
 import { agentSendText, agentUploadMedia, agentSendMedia } from "./agent-api.js";
 import { checkDmPolicy } from "./dm-policy.js";
 import { checkGroupPolicy } from "./group-policy.js";
@@ -378,6 +379,7 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
     chatType: isGroupChat ? "group" : "single",
   });
 
+  // 会话元数据只负责补齐默认推理级别，不参与请求预算计算。
   await ensureDefaultSessionReasoningLevel({
     core,
     storePath,
@@ -385,6 +387,9 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
     ctx: ctxPayload,
     channelTag: "CB",
   });
+
+  // 请求级运行配置统一限制所有已配置 Provider 与模型，避免依赖可变会话状态。
+  const dispatchConfig = buildAgentContextRuntimeConfig(config, route.agentId);
 
   // --- Dispatch ---
   const dispatchStartedAt = Date.now();
@@ -420,7 +425,7 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
         async () => {
           await core.reply.dispatchReplyWithBufferedBlockDispatcher({
             ctx: ctxPayload,
-            cfg: config,
+            cfg: dispatchConfig,
             // Disable block-streaming since Agent API replies are sent atomically
             replyOptions: { disableBlockStreaming: true },
             dispatcherOptions: {
@@ -726,4 +731,5 @@ export function createCallbackHandler({ account, config, runtime }) {
 export const callbackInboundTesting = {
   loadLocalReplyMedia,
   resolveCallbackFinalText,
+  processCallbackMessage,
 };

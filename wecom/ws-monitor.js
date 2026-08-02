@@ -10,6 +10,7 @@ import { agentSendMedia, agentSendText, agentUploadMedia } from "./agent-api.js"
 import { applyOutboundSenderProtocol, resolveOutboundSenderLabel } from "./outbound-sender-protocol.js";
 import { logger } from "../logger.js";
 import { normalizeThinkingTags } from "../think-parser.js";
+import { buildAgentContextRuntimeConfig } from "./agent-context-runtime.js";
 import { MessageDeduplicator } from "../utils.js";
 import {
   extractGroupMessageContent,
@@ -2026,6 +2027,9 @@ async function processWsMessage({
     channelTag: "WS",
   });
 
+  // 请求级运行配置统一限制所有已配置 Provider 与模型，避免依赖可变会话状态。
+  const dispatchConfig = buildAgentContextRuntimeConfig(config, route.agentId);
+
   const runDispatch = async () => {
     let cleanedUp = false;
     const safeCleanup = () => {
@@ -2048,7 +2052,7 @@ async function processWsMessage({
         async () => {
           await core.reply.dispatchReplyWithBufferedBlockDispatcher({
             ctx: ctxPayload,
-            cfg: config,
+            cfg: dispatchConfig,
             replyOptions: {
               disableBlockStreaming: false,
               onReasoningStream: async (payload) => {

@@ -276,6 +276,108 @@ describe("resolveCallbackFinalText", () => {
   });
 });
 
+describe("callback agent context runtime config", () => {
+  it("maps the routed agent context cap into the callback dispatch config", async () => {
+    // 账号配置关闭动态路由并允许私聊，以便只验证 callback 分发边界。
+    const accountConfig = {
+      botId: "bot-123",
+      secret: "secret-123",
+      dmPolicy: "open",
+      allowFrom: ["*"],
+      dynamicAgents: { enabled: false },
+      commands: { enabled: false },
+    };
+    // 共享配置模拟 00252 的真实 Agent 与 Qwen 模型声明。
+    const config = {
+      channels: { wecom: accountConfig },
+      agents: {
+        defaults: { mediaMaxMb: 5 },
+        list: [
+          {
+            id: "wecom-dm-00252",
+            default: true,
+            contextTokens: 64_000,
+            model: {
+              primary: "qwen/qwen3.7-plus",
+              fallbacks: ["backup/backup-model"],
+            },
+          },
+        ],
+      },
+      models: {
+        providers: {
+          qwen: {
+            models: [{ id: "qwen3.7-plus", contextWindow: 1_000_000 }],
+          },
+          backup: {
+            models: [{ id: "backup-model", contextWindow: 200_000 }],
+          },
+          override: {
+            models: [{ id: "override-model", contextWindow: 200_000 }],
+          },
+        },
+      },
+      session: {},
+    };
+    // Callback 测试账号不配置主动发送凭据，避免访问外部企微接口。
+    const account = makeAccount({ config: accountConfig, agentCredentials: null });
+    // 分发配置记录 callback 实际交给 OpenClaw 的请求参数。
+    let dispatchedConfig;
+    // 运行时保留真实 callback 编排，只替换 OpenClaw 与外部发送边界。
+    const runtime = {
+      routing: {
+        resolveAgentRoute: () => ({
+          agentId: "wecom-dm-00252",
+          sessionKey: "agent:wecom-dm-00252:wecom:dm:00252",
+        }),
+      },
+      reply: {
+        resolveEnvelopeFormatOptions: () => ({}),
+        formatAgentEnvelope: ({ body }) => body,
+        finalizeInboundContext: (context) => context,
+        dispatchReplyWithBufferedBlockDispatcher: async ({ cfg, dispatcherOptions }) => {
+          dispatchedConfig = cfg;
+          await dispatcherOptions.deliver({ text: "已收到" }, { kind: "final" });
+        },
+      },
+      session: {
+        resolveStorePath: () => path.join(os.tmpdir(), "callback-context-cap-sessions.json"),
+        readSessionUpdatedAt: () => null,
+        recordSessionMetaFromInbound: async () => ({
+          // 只返回推理默认值，验证预算覆盖不依赖会话模型元数据。
+          reasoningLevel: "stream",
+        }),
+      },
+    };
+    // 解析结果模拟企微 HTTP callback 收到的 00252 普通文本消息。
+    const parsedMsg = {
+      msgId: `callback-context-cap-${Date.now()}`,
+      senderId: "00252",
+      chatId: "00252",
+      isGroupChat: false,
+      text: "普通消息",
+      mediaId: null,
+      mediaType: null,
+    };
+
+    await callbackInboundTesting.processCallbackMessage({ parsedMsg, account, config, runtime });
+
+    assert.notStrictEqual(dispatchedConfig, config);
+    assert.equal(
+      dispatchedConfig.models.providers.qwen.models[0].contextTokens,
+      64_000,
+    );
+    assert.equal(
+      dispatchedConfig.models.providers.backup.models[0].contextTokens,
+      64_000,
+    );
+    assert.equal(
+      dispatchedConfig.models.providers.override.models[0].contextTokens,
+      64_000,
+    );
+  });
+});
+
 // ---------------------------------------------------------------------------
 // createCallbackHandler — GET (URL verification)
 // ---------------------------------------------------------------------------

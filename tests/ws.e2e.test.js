@@ -222,10 +222,10 @@ function createRuntime({
       resolveEnvelopeFormatOptions: () => ({}),
       formatAgentEnvelope: ({ body }) => body,
       finalizeInboundContext: (ctx) => ctx,
-      dispatchReplyWithBufferedBlockDispatcher: async ({ ctx, dispatcherOptions, replyOptions }) => {
+      dispatchReplyWithBufferedBlockDispatcher: async ({ ctx, cfg, dispatcherOptions, replyOptions }) => {
         ctxs.push(ctx);
         if (typeof dispatchReply === "function") {
-          await dispatchReply({ ctx, dispatcherOptions, replyOptions });
+          await dispatchReply({ ctx, cfg, dispatcherOptions, replyOptions });
           return;
         }
         const response = await replyPayloadFactory(ctx);
@@ -247,6 +247,7 @@ function createRuntime({
       readSessionUpdatedAt: () => null,
       recordSessionMetaFromInbound: async (payload) => {
         recordSessionMetaCalls.push(payload);
+        return undefined;
       },
     },
     media: {
@@ -314,6 +315,7 @@ function createEventFrame(eventtype, overrides = {}) {
 }
 
 async function startHarness({
+  openclawConfig,
   configOverrides,
   replyPayloadFactory,
   dispatchReply,
@@ -321,7 +323,7 @@ async function startHarness({
   resolveAgentRoute,
   loadWebMedia,
 } = {}) {
-  const config = createWecomConfig(configOverrides);
+  const config = openclawConfig ?? createWecomConfig(configOverrides);
   const account = createAccount(config);
   const runtime = createRuntime({
     tempDir: process.env.OPENCLAW_STATE_DIR,
@@ -470,6 +472,270 @@ describe("WS e2e", () => {
       assert.equal(harness.runtime.ctxs[0].RawBody, "你好，机器人");
       assert.equal(harness.wsClient.replyStreamCalls[0].content, "文本已收到");
       assert.equal(harness.wsClient.replyStreamCalls[0].finish, true);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("maps the routed agent context cap into the WS dispatch config without mutating shared config", async () => {
+    // 共享配置用于验证请求级覆盖不会污染后续用户请求。
+    const config = createWecomConfig();
+    config.agents.list = [
+      {
+        id: "wecom-dm-00252",
+        default: true,
+        contextTokens: 64_000,
+        model: { primary: "qwen/qwen3.7-plus" },
+      },
+    ];
+    config.models = {
+      providers: {
+        qwen: {
+          models: [{ id: "qwen3.7-plus", contextWindow: 1_000_000 }],
+        },
+      },
+    };
+    // 原始快照用于断言共享配置未被请求级映射修改。
+    const originalConfig = structuredClone(config);
+    // 分发配置记录本次实际传给 OpenClaw 的运行参数。
+    let dispatchedConfig;
+    // 测试运行器模拟 00252 的固定 Agent 路由。
+    const harness = await startHarness({
+      openclawConfig: config,
+      resolveAgentRoute: () => ({
+        agentId: "wecom-dm-00252",
+        sessionKey: "agent:wecom-dm-00252:wecom:dm:00252",
+      }),
+      dispatchReply: async ({ cfg, dispatcherOptions }) => {
+        dispatchedConfig = cfg;
+        await dispatcherOptions.deliver({ text: "已收到" }, { kind: "final" });
+      },
+    });
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          from: { userid: "00252" },
+          text: { content: "普通消息" },
+        }),
+      );
+
+      await eventually(() => assert.ok(dispatchedConfig));
+      assert.notStrictEqual(dispatchedConfig, config);
+      assert.equal(
+        dispatchedConfig.models.providers.qwen.models[0].contextTokens,
+        64_000,
+      );
+      assert.deepEqual(config, originalConfig);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("keeps the shared WS dispatch config for an agent without a context cap", async () => {
+    // 共享配置模拟尚未进入金丝雀范围的普通企微用户。
+    const config = createWecomConfig();
+    config.agents.list = [
+      {
+        id: "wecom-dm-other",
+        default: true,
+        model: { primary: "qwen/qwen3.7-plus" },
+      },
+    ];
+    config.models = {
+      providers: {
+        qwen: {
+          models: [{ id: "qwen3.7-plus", contextWindow: 1_000_000 }],
+        },
+      },
+    };
+    // 分发配置记录无 Agent 上限时的实际配置对象。
+    let dispatchedConfig;
+    // 测试运行器模拟非金丝雀用户的 Agent 路由。
+    const harness = await startHarness({
+      openclawConfig: config,
+      resolveAgentRoute: () => ({
+        agentId: "wecom-dm-other",
+        sessionKey: "agent:wecom-dm-other:wecom:dm:other",
+      }),
+      dispatchReply: async ({ cfg, dispatcherOptions }) => {
+        dispatchedConfig = cfg;
+        await dispatcherOptions.deliver({ text: "已收到" }, { kind: "final" });
+      },
+    });
+
+    try {
+      harness.wsClient.emit("message", createMessageFrame({ from: { userid: "other" } }));
+
+      await eventually(() => assert.ok(dispatchedConfig));
+      assert.strictEqual(dispatchedConfig, config);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("does not raise an existing smaller model cap for the routed WS agent", async () => {
+    // 共享配置包含比 Agent 金丝雀上限更小的模型级运行上限。
+    const config = createWecomConfig();
+    config.agents.list = [
+      {
+        id: "wecom-dm-00252",
+        default: true,
+        contextTokens: 64_000,
+        model: { primary: "qwen/qwen3.7-plus" },
+      },
+    ];
+    config.models = {
+      providers: {
+        qwen: {
+          models: [
+            { id: "qwen3.7-plus", contextWindow: 1_000_000, contextTokens: 32_000 },
+          ],
+        },
+      },
+    };
+    // 分发配置记录合并 Agent 与模型上限后的请求参数。
+    let dispatchedConfig;
+    // 测试运行器固定路由到带 64k 上限的 Agent。
+    const harness = await startHarness({
+      openclawConfig: config,
+      resolveAgentRoute: () => ({
+        agentId: "wecom-dm-00252",
+        sessionKey: "agent:wecom-dm-00252:wecom:dm:00252",
+      }),
+      dispatchReply: async ({ cfg, dispatcherOptions }) => {
+        dispatchedConfig = cfg;
+        await dispatcherOptions.deliver({ text: "已收到" }, { kind: "final" });
+      },
+    });
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          from: { userid: "00252" },
+          text: { content: "继续测试" },
+        }),
+      );
+
+      await eventually(() => assert.ok(dispatchedConfig));
+      assert.equal(
+        dispatchedConfig.models.providers.qwen.models[0].contextTokens,
+        32_000,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("uses the smallest agent, provider and model cap for the routed WS agent", async () => {
+    // 共享配置故意让 Provider 上限小于 Agent 与模型上限。
+    const config = createWecomConfig();
+    config.agents.list = [
+      {
+        id: "wecom-dm-00252",
+        default: true,
+        contextTokens: 64_000,
+        model: { primary: "qwen/qwen3.7-plus" },
+      },
+    ];
+    config.models = {
+      providers: {
+        qwen: {
+          contextTokens: 16_000,
+          models: [
+            { id: "qwen3.7-plus", contextWindow: 1_000_000, contextTokens: 32_000 },
+          ],
+        },
+      },
+    };
+    // 分发配置记录三层上限合并后的请求参数。
+    let dispatchedConfig;
+    // 测试运行器固定路由到 00252 Agent。
+    const harness = await startHarness({
+      openclawConfig: config,
+      resolveAgentRoute: () => ({
+        agentId: "wecom-dm-00252",
+        sessionKey: "agent:wecom-dm-00252:wecom:dm:00252",
+      }),
+      dispatchReply: async ({ cfg, dispatcherOptions }) => {
+        dispatchedConfig = cfg;
+        await dispatcherOptions.deliver({ text: "已收到" }, { kind: "final" });
+      },
+    });
+
+    try {
+      harness.wsClient.emit("message", createMessageFrame({ from: { userid: "00252" } }));
+
+      await eventually(() => assert.ok(dispatchedConfig));
+      assert.equal(
+        dispatchedConfig.models.providers.qwen.models[0].contextTokens,
+        16_000,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("caps every configured provider without relying on persisted WS session metadata", async () => {
+    // 共享配置包含主模型、自动 fallback 与排队期间可能切换到的模型。
+    const config = createWecomConfig();
+    config.agents.list = [
+      {
+        id: "wecom-dm-00252",
+        default: true,
+        contextTokens: 64_000,
+        model: {
+          primary: "qwen/qwen3.7-plus",
+          fallbacks: ["backup/backup-model"],
+        },
+      },
+    ];
+    config.models = {
+      providers: {
+        qwen: {
+          models: [{ id: "qwen3.7-plus", contextWindow: 1_000_000 }],
+        },
+        backup: {
+          models: [{ id: "backup-model", contextWindow: 200_000 }],
+        },
+        override: {
+          models: [{ id: "override-model", contextWindow: 200_000 }],
+        },
+      },
+    };
+    // 分发配置记录所有本次请求可能选择的模型上限。
+    let dispatchedConfig;
+    // 测试运行器返回持久化会话中的模型覆盖信息。
+    const harness = await startHarness({
+      openclawConfig: config,
+      resolveAgentRoute: () => ({
+        agentId: "wecom-dm-00252",
+        sessionKey: "agent:wecom-dm-00252:wecom:dm:00252",
+      }),
+      dispatchReply: async ({ cfg, dispatcherOptions }) => {
+        dispatchedConfig = cfg;
+        await dispatcherOptions.deliver({ text: "已收到" }, { kind: "final" });
+      },
+    });
+
+    try {
+      harness.wsClient.emit("message", createMessageFrame({ from: { userid: "00252" } }));
+
+      await eventually(() => assert.ok(dispatchedConfig));
+      assert.equal(
+        dispatchedConfig.models.providers.qwen.models[0].contextTokens,
+        64_000,
+      );
+      assert.equal(
+        dispatchedConfig.models.providers.backup.models[0].contextTokens,
+        64_000,
+      );
+      assert.equal(
+        dispatchedConfig.models.providers.override.models[0].contextTokens,
+        64_000,
+      );
     } finally {
       await harness.stop();
     }
