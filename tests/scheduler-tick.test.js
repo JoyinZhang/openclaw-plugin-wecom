@@ -576,6 +576,49 @@ describe("scheduler tick", () => {
     assert.equal(sentTexts.length, 1);
   });
 
+  it("leaves a due one-time message pending when its delivery channel is not ready", async () => {
+    await createJob(
+      {
+        jobId: "waiting-for-delivery",
+        runAt: "2026-05-28T09:00:00+08:00",
+        message: "连接恢复后再发送",
+        notifyOn: [],
+      },
+      {
+        agentId: "wecom-dm-01241",
+        accountId: "default",
+        config,
+        now: new Date("2026-05-28T08:45:00+08:00"),
+      },
+    );
+
+    let sendCount = 0;
+    const summary = await runSchedulerTick({
+      config,
+      now: new Date("2026-05-28T09:00:00+08:00"),
+      async canRunJob() {
+        return false;
+      },
+      async runJob() {
+        throw new Error("runJob should not be called");
+      },
+      async sendText() {
+        sendCount += 1;
+        return { messageId: "unexpected" };
+      },
+      async sendMedia() {
+        throw new Error("sendMedia should not be called");
+      },
+    });
+
+    assert.equal(summary.jobsRun, 0);
+    assert.equal(sendCount, 0);
+    const [job] = await listJobs({ config, agentId: "wecom-dm-01241" });
+    assert.equal(job.enabled, true);
+    assert.equal(job.nextRunAt, "2026-05-28T01:00:00.000Z");
+    assert.equal(job.lastAttemptAt, undefined);
+  });
+
   it("disables a one-time message job even when delivery fails", async () => {
     await createJob(
       {

@@ -454,6 +454,7 @@ async function maybeSendRunNotification({ job, config, runResult, sendText }) {
 export async function runSchedulerTick({
   config,
   now = new Date(),
+  canRunJob = () => true,
   runJob,
   sendText,
   sendMedia,
@@ -501,6 +502,11 @@ export async function runSchedulerTick({
           jobId: job.jobId,
         });
         if (!isDueJob(currentJob, effectiveNow)) {
+          continue;
+        }
+
+        // 发送通道未就绪时保留原调度点，避免一次性任务在副作用前被消费。
+        if (!(await canRunJob(currentJob))) {
           continue;
         }
 

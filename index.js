@@ -9,6 +9,7 @@ import { createWeComMcpTool } from "./wecom/mcp-tool.js";
 import { createImageStudioTool } from "./wecom/image-studio-tool.js";
 import { createStageBrowserMediaTool } from "./wecom/browser-media-tool.js";
 import { buildScheduleJobGuidance, createScheduleJobTool } from "./wecom/scheduler-tool.js";
+import { createWecomSchedulerService } from "./wecom/scheduler-service.js";
 import { resolveQwenImageToolsConfig, wecomPluginConfigSchema } from "./wecom/plugin-config.js";
 import {
   getSessionChatInfo,
@@ -54,6 +55,7 @@ const plugin = {
     }
 
     api.registerChannel({ plugin: wecomChannelPlugin });
+    api.registerService(createWecomSchedulerService(api));
 
     // Register HTTP callback endpoints for all accounts that have callback config
     for (const accountId of listAccountIds(api.config)) {
