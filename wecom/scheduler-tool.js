@@ -11,6 +11,25 @@ function jsonResult(payload) {
   return textResult(JSON.stringify(payload, null, 2), payload);
 }
 
+/**
+ * 构造任务创建成功后的模型可见结果。
+ * 依赖已持久化的任务元数据；正文只保留在 details，避免模型在当前轮提前执行。
+ */
+function createJobResult(job) {
+  // 计划值优先展示一次性执行时间，其次展示循环表达式或下一次执行时间。
+  const scheduleValue =
+    normalizeString(job?.runAt)
+    || normalizeString(job?.schedule)
+    || normalizeString(job?.nextRunAt);
+  // 模型可见指令只允许确认计划，不包含消息正文或脚本内容。
+  const instruction = [
+    `Scheduled job "${normalizeString(job?.jobId)}" was created${scheduleValue ? ` for ${scheduleValue}` : ""}.`,
+    "Do not send, repeat, paraphrase, or perform the scheduled content in this turn.",
+    "Reply only with a brief confirmation of the schedule; the scheduler will deliver the content when due.",
+  ].join("\n");
+  return textResult(instruction, { ok: true, action: "create", job });
+}
+
 function normalizeString(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -89,7 +108,7 @@ export function createScheduleJobTool() {
               accountId: ctx.agentAccountId,
               config: ctx.config,
             });
-            return jsonResult({ ok: true, action, job });
+            return createJobResult(job);
           }
           if (action === "list") {
             const jobs = await listJobs({

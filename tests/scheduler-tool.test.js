@@ -171,12 +171,19 @@ describe("schedule_job tool", () => {
     const createResult = await tool.execute("tool-create", {
       action: "create",
       jobId: "daily-report",
-      schedule: "0 9 * * *",
+      runAt: new Date(Date.now() + 60_000).toISOString(),
       message: "查看日报",
     });
-    const createdPayload = JSON.parse(createResult.content[0].text);
-    assert.equal(createdPayload.ok, true);
-    assert.equal(createdPayload.job.jobId, "daily-report");
+    // 创建结果的模型可见文本不得回显任务正文，避免当前轮提前执行定时内容。
+    const createInstruction = createResult.content[0].text;
+    assert.doesNotMatch(createInstruction, /查看日报/);
+    assert.match(createInstruction, /do not send, repeat, paraphrase, or perform/i);
+    // 结构化详情仍保留任务创建结果，供宿主侧诊断和展示使用。
+    assert.equal(createResult.details.ok, true);
+    assert.equal(createResult.details.job.jobId, "daily-report");
+    // 持久化任务必须保留原始正文，确保到点后仍发送正确内容。
+    const [createdJob] = await listJobs({ config, agentId: "wecom-dm-01241" });
+    assert.equal(createdJob.message, "查看日报");
 
     const listResult = await tool.execute("tool-list", { action: "list" });
     const listPayload = JSON.parse(listResult.content[0].text);
