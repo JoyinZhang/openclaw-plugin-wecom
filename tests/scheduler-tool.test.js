@@ -135,6 +135,11 @@ describe("schedule_job tool", () => {
     });
     const guidance = wecomResult?.appendSystemContext ?? "";
     assert.match(guidance, /schedule_job/);
+    assert.match(guidance, /confirmation containing only the scheduled time/i);
+    assert.match(
+      guidance,
+      /MUST NOT include any scheduled message or script content, even if that content appeared in the user's request/i,
+    );
     assert.match(guidance, /cron/i);
     assert.match(guidance, /install_cron/);
     assert.match(guidance, /run_due/);

@@ -43,6 +43,8 @@ export function buildScheduleJobGuidance() {
     "[WeCom scheduled task rule]",
     "For reminders and scheduled work, MUST use the schedule_job tool.",
     "For action=create, provide exactly one of schedule (a 5-field cron expression) or runAt (an ISO date-time), and exactly one of message or script.",
+    "After action=create succeeds, the response in that same turn MUST be a brief confirmation containing only the scheduled time.",
+    "The confirmation MUST NOT include any scheduled message or script content, even if that content appeared in the user's request; do not quote, repeat, paraphrase, summarize, or perform it before the scheduler runs.",
     "Use only action=create/list/disable/enable/delete for jobs owned by the current Agent.",
     "Do NOT invoke host cron, install_cron, run_due, the exec tool, shell scheduling commands, or heredoc to create or run schedules.",
     "Do NOT assume /workspace is a host path or provide any host path; schedule_job stores scripts in the current Agent's isolated exports directory.",
