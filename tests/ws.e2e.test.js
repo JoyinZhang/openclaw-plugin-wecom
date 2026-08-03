@@ -10,6 +10,7 @@ import { logger } from "../logger.js";
 import { wecomChannelPlugin } from "../wecom/channel-plugin.js";
 import { DEFAULT_WELCOME_MESSAGES } from "../wecom/constants.js";
 import { getAccountTelemetry, resetRuntimeTelemetryForTesting } from "../wecom/runtime-telemetry.js";
+import { createScheduleJobTool } from "../wecom/scheduler-tool.js";
 import { resetStateForTesting, setOpenclawConfig, setRuntime } from "../wecom/state.js";
 import { startWsMonitor } from "../wecom/ws-monitor.js";
 import { resetWsStateForTesting, setWsClient } from "../wecom/ws-state.js";
@@ -472,6 +473,67 @@ describe("WS e2e", () => {
       assert.equal(harness.runtime.ctxs[0].RawBody, "你好，机器人");
       assert.equal(harness.wsClient.replyStreamCalls[0].content, "文本已收到");
       assert.equal(harness.wsClient.replyStreamCalls[0].finish, true);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("replaces a schedule creation reply with a time-only confirmation", async () => {
+    // 调度目录用于执行真实的任务创建流程并隔离测试数据。
+    const schedulerRoot = path.join(tempDir, "scheduler-confirmation-override");
+    // 固定会话键用于关联工具创建结果和企微当前轮回复。
+    const sessionKey = "agent:wecom-dm-00252:wecom:dm:00252";
+    // 任务正文哨兵用于证明模型复述内容不会到达企微。
+    const scheduledContent = "第二次定时验证-0803";
+    // 固定未来时间用于独立断言本地时区确认文本。
+    const runAt = "2099-08-03T08:18:00.000Z";
+    // 测试配置启用独立 schedulerRoot，其他企微行为保持真实路径。
+    const config = createWecomConfig({ schedulerRoot });
+    // 分发器模拟模型在工具成功后仍复述用户指定的任务正文。
+    const harness = await startHarness({
+      openclawConfig: config,
+      resolveAgentRoute: () => ({
+        agentId: "wecom-dm-00252",
+        sessionKey,
+      }),
+      dispatchReply: async ({ dispatcherOptions }) => {
+        // 真实调度工具负责创建任务并登记当前轮确认状态。
+        const tool = createScheduleJobTool()({
+          agentId: "wecom-dm-00252",
+          agentAccountId: "default",
+          config,
+          sessionKey,
+        });
+        // 创建结果用于确认测试确实经过成功的生产工具路径。
+        const createResult = await tool.execute("tool-create", {
+          action: "create",
+          jobId: "verify-0803-1618",
+          runAt,
+          message: scheduledContent,
+        });
+        assert.equal(createResult.details.ok, true);
+        await dispatcherOptions.deliver(
+          { text: `已设好，届时会发送“${scheduledContent}”。` },
+          { kind: "final" },
+        );
+      },
+    });
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          from: { userid: "00252" },
+          text: { content: `2分钟后向我发送“${scheduledContent}”` },
+        }),
+      );
+
+      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 1));
+      assert.equal(
+        harness.wsClient.replyStreamCalls[0].content,
+        "已设置，将在 2099-08-03 16:18 执行。",
+      );
+      assert.doesNotMatch(harness.wsClient.replyStreamCalls[0].content, /第二次定时验证-0803/);
     } finally {
       await harness.stop();
     }

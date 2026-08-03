@@ -1,5 +1,10 @@
 import { createJob, deleteJob, getJob, listJobs, setJobEnabled } from "./scheduler-store.js";
 
+// 创建任务后的确认覆盖最多保留一分钟，避免异常中断导致会话状态长期占用。
+const SCHEDULE_CONFIRMATION_TTL_MS = 60_000;
+// 会话级确认映射用于把工具执行结果安全传递到企微最终回复边界。
+const pendingScheduleConfirmations = new Map();
+
 function textResult(text, details) {
   return {
     content: [{ type: "text", text }],
@@ -32,6 +37,103 @@ function createJobResult(job) {
 
 function normalizeString(value) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * 生成会话级确认状态键。
+ * 优先依赖 OpenClaw 会话键保证会话隔离，仅在缺失时退回当前 Agent。
+ */
+function resolveScheduleConfirmationKey({ sessionKey, agentId }) {
+  // 规范化会话键用于隔离同一 Agent 的不同会话。
+  const normalizedSessionKey = normalizeString(sessionKey);
+  if (normalizedSessionKey) {
+    return `session:${normalizedSessionKey}`;
+  }
+  // Agent 键仅用于旧版工具上下文未提供 sessionKey 的兼容路径。
+  const normalizedAgentId = normalizeString(agentId);
+  return normalizedAgentId ? `agent:${normalizedAgentId}` : "";
+}
+
+/**
+ * 将一次性执行时间转换为用户所在时区的固定格式。
+ * 依赖任务 runAt 和 timezone；无效时间退回原始值供确认文本展示。
+ */
+function formatScheduleRunAt(runAt, timezone) {
+  // 执行时间对象用于校验并转换 ISO 时间。
+  const runAtDate = new Date(runAt);
+  if (!Number.isFinite(runAtDate.getTime())) {
+    return runAt;
+  }
+  // 格式化分段用于避免不同系统 locale 产生不同日期顺序。
+  const formattedParts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: normalizeString(timezone) || "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(runAtDate);
+  // 日期字段映射用于构造稳定的 YYYY-MM-DD HH:mm 文本。
+  const dateParts = Object.fromEntries(
+    formattedParts
+      .filter((part) => part.type !== "literal")
+      .map((part) => [part.type, part.value]),
+  );
+  return `${dateParts.year}-${dateParts.month}-${dateParts.day} ${dateParts.hour}:${dateParts.minute}`;
+}
+
+/**
+ * 构造不包含任务正文的确定性企微确认文本。
+ * 一次性任务展示本地执行时间，周期任务展示 cron 计划。
+ */
+function buildScheduleConfirmation(job) {
+  // 一次性执行时间用于生成用户可读的本地时间。
+  const runAt = normalizeString(job?.runAt);
+  if (runAt) {
+    return `已设置，将在 ${formatScheduleRunAt(runAt, job?.timezone)} 执行。`;
+  }
+  // cron 表达式是周期任务唯一允许出现在创建轮的计划信息。
+  const schedule = normalizeString(job?.schedule);
+  return schedule ? `已设置，将按 ${schedule} 执行。` : "已设置，定时任务将按计划执行。";
+}
+
+/**
+ * 登记当前会话创建任务后的确定性确认文本。
+ * 依赖工具上下文和已持久化 Job；一分钟后自动清理未消费状态。
+ */
+function recordPendingScheduleConfirmation({ sessionKey, agentId, job }) {
+  // 状态键用于把同一轮工具执行和企微回复关联起来。
+  const key = resolveScheduleConfirmationKey({ sessionKey, agentId });
+  if (!key) {
+    return;
+  }
+  // 状态对象通过引用身份防止旧定时器删除同键的新确认。
+  const entry = { text: buildScheduleConfirmation(job) };
+  pendingScheduleConfirmations.set(key, entry);
+  // 清理定时器限制异常分发中断时的内存占用。
+  const cleanupTimer = setTimeout(() => {
+    if (pendingScheduleConfirmations.get(key) === entry) {
+      pendingScheduleConfirmations.delete(key);
+    }
+  }, SCHEDULE_CONFIRMATION_TTL_MS);
+  cleanupTimer.unref?.();
+}
+
+/**
+ * 消费当前会话待发送的确定性确认文本。
+ * 依赖与工具上下文一致的 sessionKey 或 Agent 回退键；每次创建仅消费一次。
+ */
+export function consumePendingScheduleConfirmation({ sessionKey, agentId }) {
+  // 状态键用于定位当前企微会话的待发送确认。
+  const key = resolveScheduleConfirmationKey({ sessionKey, agentId });
+  if (!key) {
+    return "";
+  }
+  // 待发送状态读取后立即删除，避免覆盖后续普通回复。
+  const entry = pendingScheduleConfirmations.get(key);
+  pendingScheduleConfirmations.delete(key);
+  return entry?.text ?? "";
 }
 
 /**
@@ -109,6 +211,11 @@ export function createScheduleJobTool() {
               agentId: ctx.agentId,
               accountId: ctx.agentAccountId,
               config: ctx.config,
+            });
+            recordPendingScheduleConfirmation({
+              sessionKey: ctx.sessionKey,
+              agentId: ctx.agentId,
+              job,
             });
             return createJobResult(job);
           }

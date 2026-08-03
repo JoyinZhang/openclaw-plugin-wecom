@@ -68,6 +68,7 @@ import { listAccountIds, resolveAccount } from "./accounts.js";
 import { loadWelcomeMessagesFromFile } from "./welcome-messages-file.js";
 import { tryHandleSchedulerFastPath } from "./scheduler-fast-path.js";
 import { appendSchedulerFastPathTurn } from "./scheduler-fast-path-transcript.js";
+import { consumePendingScheduleConfirmation } from "./scheduler-tool.js";
 
 const DEFAULT_AGENT_ID = "main";
 const DEFAULT_STATE_DIRNAME = ".openclaw";
@@ -2032,12 +2033,34 @@ async function processWsMessage({
 
   const runDispatch = async () => {
     let cleanedUp = false;
+    // 当前分发的固定确认文本用于屏蔽模型复述的任务正文和后续流式分块。
+    let scheduleConfirmationOverride = "";
     const safeCleanup = () => {
       if (cleanedUp) {
         return;
       }
       cleanedUp = true;
       cleanupState();
+    };
+
+    /**
+     * 应用当前会话的定时任务确认覆盖。
+     * 依赖 schedule_job 创建时登记的会话状态；命中后仅保留固定时间确认。
+     */
+    const applyScheduleConfirmationOverride = () => {
+      if (!scheduleConfirmationOverride) {
+        scheduleConfirmationOverride = consumePendingScheduleConfirmation({
+          sessionKey: ctxPayload.SessionKey ?? route.sessionKey,
+          agentId: route.agentId,
+        });
+      }
+      if (!scheduleConfirmationOverride) {
+        return false;
+      }
+      state.accumulatedText = scheduleConfirmationOverride;
+      state.replyMediaUrls.length = 0;
+      state.pendingMediaUrls.length = 0;
+      return true;
     };
 
     try {
@@ -2089,16 +2112,22 @@ async function processWsMessage({
                 const normalized = normalizeReplyPayload(payload);
                 const chunk = normalized.text;
                 const mediaUrls = normalized.mediaUrls;
+                // 当前工具轮命中时，所有模型可见正文和媒体均由固定确认替代。
+                const hasScheduleConfirmationOverride = applyScheduleConfirmationOverride();
 
                 if (chunk) {
                   stopWaitingModelUpdates();
-                  state.accumulatedText += chunk;
+                  if (!hasScheduleConfirmationOverride) {
+                    state.accumulatedText += chunk;
+                  }
                 }
 
-                for (const mediaUrl of mediaUrls) {
-                  if (!state.replyMediaUrls.includes(mediaUrl)) {
-                    state.replyMediaUrls.push(mediaUrl);
-                    state.pendingMediaUrls.push(mediaUrl);
+                if (!hasScheduleConfirmationOverride){
+                  for (const mediaUrl of mediaUrls) {
+                    if (!state.replyMediaUrls.includes(mediaUrl)) {
+                      state.replyMediaUrls.push(mediaUrl);
+                      state.pendingMediaUrls.push(mediaUrl);
+                    }
                   }
                 }
 
@@ -2150,6 +2179,9 @@ async function processWsMessage({
           });
         },
       );
+
+      // 工具成功但模型未产出可见分块时，仍保证发送确定性确认。
+      applyScheduleConfirmationOverride();
 
       // Flush the latest throttled snapshot before finish=true so reasoning
       // and visible deltas are not collapsed away by the final frame.
