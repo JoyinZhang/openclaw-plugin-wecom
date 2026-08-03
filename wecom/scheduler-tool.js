@@ -43,17 +43,21 @@ function normalizeString(value) {
 }
 
 /**
- * 生成会话级确认状态键。
- * 优先依赖 OpenClaw 会话键保证会话隔离，仅在缺失时退回当前 Agent。
+ * 生成隔离的确认状态键。
+ * 动态企微 Agent 与唯一私聊或群聊绑定，使用 Agent 键对齐 Gateway 与沙箱进程；共享 Agent 仍使用完整会话键。
  */
 function resolveScheduleConfirmationKey({ sessionKey, agentId }) {
-  // 规范化会话键用于隔离同一 Agent 的不同会话。
+  // 规范化 Agent 标识用于识别一对一绑定企微会话的动态 Agent。
+  const normalizedAgentId = normalizeString(agentId);
+  if (/^wecom-(?:dm|group)-/.test(normalizedAgentId)) {
+    return `agent:${normalizedAgentId}`;
+  }
+  // 规范化会话键用于隔离共享 Agent 下的不同用户和会话。
   const normalizedSessionKey = normalizeString(sessionKey);
   if (normalizedSessionKey) {
     return `session:${normalizedSessionKey}`;
   }
   // Agent 键仅用于旧版工具上下文未提供 sessionKey 的兼容路径。
-  const normalizedAgentId = normalizeString(agentId);
   return normalizedAgentId ? `agent:${normalizedAgentId}` : "";
 }
 

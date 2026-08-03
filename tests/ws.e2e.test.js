@@ -481,8 +481,10 @@ describe("WS e2e", () => {
   it("replaces a schedule creation reply with a time-only confirmation", async () => {
     // 调度目录用于执行真实的任务创建流程并隔离测试数据。
     const schedulerRoot = path.join(tempDir, "scheduler-confirmation-override");
-    // 固定会话键用于关联工具创建结果和企微当前轮回复。
-    const sessionKey = "agent:wecom-dm-00252:wecom:dm:00252";
+    // Gateway 路由键保留动态 Agent 的主会话别名，复现企微分发边界。
+    const routeSessionKey = "agent:wecom-dm-00252:main";
+    // 工具进程使用 OpenClaw 的运行时权限会话键，复现生产中的隔离上下文。
+    const runtimePolicySessionKey = "agent:wecom-dm-00252:wecom:default:direct:00252";
     // 任务正文哨兵用于证明模型复述内容不会到达企微。
     const scheduledContent = "第二次定时验证-0803";
     // 固定未来时间用于独立断言本地时区确认文本。
@@ -494,7 +496,7 @@ describe("WS e2e", () => {
       openclawConfig: config,
       resolveAgentRoute: () => ({
         agentId: "wecom-dm-00252",
-        sessionKey,
+        sessionKey: routeSessionKey,
       }),
       dispatchReply: async ({ dispatcherOptions }) => {
         // 子进程脚本模拟真实 Agent 沙箱中的工具执行，与 Gateway 不共享内存。
@@ -505,7 +507,7 @@ describe("WS e2e", () => {
             agentId: "wecom-dm-00252",
             agentAccountId: "default",
             config: { channels: { wecom: { schedulerRoot: ${JSON.stringify(schedulerRoot)} } } },
-            sessionKey: ${JSON.stringify(sessionKey)},
+            sessionKey: ${JSON.stringify(runtimePolicySessionKey)},
           });
           // 子进程执行结果用于保证真实任务创建成功。
           const result = await tool.execute("tool-create", {
