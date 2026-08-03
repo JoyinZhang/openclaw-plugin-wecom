@@ -2047,9 +2047,10 @@ async function processWsMessage({
      * 应用当前会话的定时任务确认覆盖。
      * 依赖 schedule_job 创建时登记的会话状态；命中后仅保留固定时间确认。
      */
-    const applyScheduleConfirmationOverride = () => {
+    const applyScheduleConfirmationOverride = async () => {
       if (!scheduleConfirmationOverride) {
-        scheduleConfirmationOverride = consumePendingScheduleConfirmation({
+        scheduleConfirmationOverride = await consumePendingScheduleConfirmation({
+          config,
           sessionKey: ctxPayload.SessionKey ?? route.sessionKey,
           agentId: route.agentId,
         });
@@ -2113,7 +2114,7 @@ async function processWsMessage({
                 const chunk = normalized.text;
                 const mediaUrls = normalized.mediaUrls;
                 // 当前工具轮命中时，所有模型可见正文和媒体均由固定确认替代。
-                const hasScheduleConfirmationOverride = applyScheduleConfirmationOverride();
+                const hasScheduleConfirmationOverride = await applyScheduleConfirmationOverride();
 
                 if (chunk) {
                   stopWaitingModelUpdates();
@@ -2181,7 +2182,7 @@ async function processWsMessage({
       );
 
       // 工具成功但模型未产出可见分块时，仍保证发送确定性确认。
-      applyScheduleConfirmationOverride();
+      await applyScheduleConfirmationOverride();
 
       // Flush the latest throttled snapshot before finish=true so reasoning
       // and visible deltas are not collapsed away by the final frame.

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
@@ -10,7 +11,6 @@ import { logger } from "../logger.js";
 import { wecomChannelPlugin } from "../wecom/channel-plugin.js";
 import { DEFAULT_WELCOME_MESSAGES } from "../wecom/constants.js";
 import { getAccountTelemetry, resetRuntimeTelemetryForTesting } from "../wecom/runtime-telemetry.js";
-import { createScheduleJobTool } from "../wecom/scheduler-tool.js";
 import { resetStateForTesting, setOpenclawConfig, setRuntime } from "../wecom/state.js";
 import { startWsMonitor } from "../wecom/ws-monitor.js";
 import { resetWsStateForTesting, setWsClient } from "../wecom/ws-state.js";
@@ -497,21 +497,32 @@ describe("WS e2e", () => {
         sessionKey,
       }),
       dispatchReply: async ({ dispatcherOptions }) => {
-        // 真实调度工具负责创建任务并登记当前轮确认状态。
-        const tool = createScheduleJobTool()({
-          agentId: "wecom-dm-00252",
-          agentAccountId: "default",
-          config,
-          sessionKey,
+        // 子进程脚本模拟真实 Agent 沙箱中的工具执行，与 Gateway 不共享内存。
+        const childScript = `
+          import { createScheduleJobTool } from "./wecom/scheduler-tool.js";
+          // 子进程工具实例用于模拟隔离 Agent 的生产调用。
+          const tool = createScheduleJobTool()({
+            agentId: "wecom-dm-00252",
+            agentAccountId: "default",
+            config: { channels: { wecom: { schedulerRoot: ${JSON.stringify(schedulerRoot)} } } },
+            sessionKey: ${JSON.stringify(sessionKey)},
+          });
+          // 子进程执行结果用于保证真实任务创建成功。
+          const result = await tool.execute("tool-create", {
+            action: "create",
+            jobId: "verify-0803-1618",
+            runAt: ${JSON.stringify(runAt)},
+            message: ${JSON.stringify(scheduledContent)},
+          });
+          if (!result.details?.ok) {
+            throw new Error(JSON.stringify(result));
+          }
+        `;
+        // 独立 Node 进程用于证明确认状态能够跨 Agent 沙箱与 Gateway 边界传递。
+        execFileSync(process.execPath, ["--input-type=module", "--eval", childScript], {
+          cwd: process.cwd(),
+          stdio: "pipe",
         });
-        // 创建结果用于确认测试确实经过成功的生产工具路径。
-        const createResult = await tool.execute("tool-create", {
-          action: "create",
-          jobId: "verify-0803-1618",
-          runAt,
-          message: scheduledContent,
-        });
-        assert.equal(createResult.details.ok, true);
         await dispatcherOptions.deliver(
           { text: `已设好，届时会发送“${scheduledContent}”。` },
           { kind: "final" },

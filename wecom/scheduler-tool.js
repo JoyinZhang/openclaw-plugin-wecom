@@ -1,9 +1,12 @@
-import { createJob, deleteJob, getJob, listJobs, setJobEnabled } from "./scheduler-store.js";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { createJob, deleteJob, getJob, listJobs, resolveJobRuntimePaths, setJobEnabled } from "./scheduler-store.js";
 
 // 创建任务后的确认覆盖最多保留一分钟，避免异常中断导致会话状态长期占用。
 const SCHEDULE_CONFIRMATION_TTL_MS = 60_000;
-// 会话级确认映射用于把工具执行结果安全传递到企微最终回复边界。
-const pendingScheduleConfirmations = new Map();
+// 确认记录目录用于跨 Agent 沙箱进程和 Gateway 进程传递一次性状态。
+const SCHEDULE_CONFIRMATIONS_DIRNAME = "confirmations";
 
 function textResult(text, details) {
   return {
@@ -55,6 +58,27 @@ function resolveScheduleConfirmationKey({ sessionKey, agentId }) {
 }
 
 /**
+ * 解析当前会话确认记录的共享文件路径。
+ * 依赖 schedulerRoot 和会话键哈希，确保文件名不暴露用户标识且不可路径穿越。
+ */
+function resolveScheduleConfirmationPaths({ config, sessionKey, agentId }) {
+  // 会话状态键用于隔离不同 Agent 和不同企微会话。
+  const key = resolveScheduleConfirmationKey({ sessionKey, agentId });
+  if (!key) {
+    return null;
+  }
+  // 调度根目录由现有任务存储配置统一解析，保证两个进程访问同一位置。
+  const { schedulerRoot } = resolveJobRuntimePaths({ config, agentId });
+  // 确认目录集中存放短期状态，文件名不直接使用外部输入。
+  const confirmationDirectory = path.join(schedulerRoot, SCHEDULE_CONFIRMATIONS_DIRNAME);
+  // 会话键摘要用于生成固定且不可路径穿越的文件名。
+  const confirmationId = createHash("sha256").update(key).digest("hex");
+  // 确认文件路径用于一次性写入和原子消费。
+  const confirmationPath = path.join(confirmationDirectory, `${confirmationId}.json`);
+  return { confirmationDirectory, confirmationPath };
+}
+
+/**
  * 将一次性执行时间转换为用户所在时区的固定格式。
  * 依赖任务 runAt 和 timezone；无效时间退回原始值供确认文本展示。
  */
@@ -100,40 +124,70 @@ function buildScheduleConfirmation(job) {
 
 /**
  * 登记当前会话创建任务后的确定性确认文本。
- * 依赖工具上下文和已持久化 Job；一分钟后自动清理未消费状态。
+ * 依赖共享调度目录和已持久化 Job；记录不包含任务正文并在一分钟后失效。
  */
-function recordPendingScheduleConfirmation({ sessionKey, agentId, job }) {
-  // 状态键用于把同一轮工具执行和企微回复关联起来。
-  const key = resolveScheduleConfirmationKey({ sessionKey, agentId });
-  if (!key) {
+async function recordPendingScheduleConfirmation({ config, sessionKey, agentId, job }) {
+  // 共享文件路径用于把 Agent 工具执行结果传递给 Gateway。
+  const paths = resolveScheduleConfirmationPaths({ config, sessionKey, agentId });
+  if (!paths) {
     return;
   }
-  // 状态对象通过引用身份防止旧定时器删除同键的新确认。
-  const entry = { text: buildScheduleConfirmation(job) };
-  pendingScheduleConfirmations.set(key, entry);
-  // 清理定时器限制异常分发中断时的内存占用。
-  const cleanupTimer = setTimeout(() => {
-    if (pendingScheduleConfirmations.get(key) === entry) {
-      pendingScheduleConfirmations.delete(key);
-    }
-  }, SCHEDULE_CONFIRMATION_TTL_MS);
-  cleanupTimer.unref?.();
+  // 确认记录只保存固定时间文本和过期时间，不保存任务正文或脚本。
+  const entry = {
+    text: buildScheduleConfirmation(job),
+    expiresAt: Date.now() + SCHEDULE_CONFIRMATION_TTL_MS,
+  };
+  // 临时文件名保证并发写入不会互相覆盖未完成内容。
+  const temporaryPath = `${paths.confirmationPath}.${randomUUID()}.tmp`;
+  await mkdir(paths.confirmationDirectory, { recursive: true, mode: 0o700 });
+  try {
+    await writeFile(temporaryPath, `${JSON.stringify(entry)}\n`, {
+      encoding: "utf8",
+      flag: "wx",
+      mode: 0o600,
+    });
+    await rename(temporaryPath, paths.confirmationPath);
+  } finally {
+    await rm(temporaryPath, { force: true });
+  }
 }
 
 /**
  * 消费当前会话待发送的确定性确认文本。
- * 依赖与工具上下文一致的 sessionKey 或 Agent 回退键；每次创建仅消费一次。
+ * 依赖共享调度目录中的短期记录；原子认领后每次创建仅消费一次。
  */
-export function consumePendingScheduleConfirmation({ sessionKey, agentId }) {
-  // 状态键用于定位当前企微会话的待发送确认。
-  const key = resolveScheduleConfirmationKey({ sessionKey, agentId });
-  if (!key) {
+export async function consumePendingScheduleConfirmation({ config, sessionKey, agentId }) {
+  // 共享文件路径用于定位当前企微会话的待发送确认。
+  const paths = resolveScheduleConfirmationPaths({ config, sessionKey, agentId });
+  if (!paths) {
     return "";
   }
-  // 待发送状态读取后立即删除，避免覆盖后续普通回复。
-  const entry = pendingScheduleConfirmations.get(key);
-  pendingScheduleConfirmations.delete(key);
-  return entry?.text ?? "";
+  // 认领文件名通过唯一后缀确保并发消费者中只有一个能够成功重命名。
+  const claimedPath = `${paths.confirmationPath}.${randomUUID()}.claimed`;
+  try {
+    await rename(paths.confirmationPath, claimedPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return "";
+    }
+    throw error;
+  }
+  try {
+    // 文件内容只包含固定确认文本和失效时间。
+    const serializedEntry = await readFile(claimedPath, "utf8");
+    // 确认记录对象用于校验失效时间后返回固定文本。
+    const entry = JSON.parse(serializedEntry);
+    // 失效时间用于防止异常中断留下的旧记录覆盖后续普通回复。
+    const expiresAt = Number(entry?.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt < Date.now()) {
+      return "";
+    }
+    return normalizeString(entry?.text) || "已设置，定时任务将按计划执行。";
+  } catch {
+    return "已设置，定时任务将按计划执行。";
+  } finally {
+    await rm(claimedPath, { force: true });
+  }
 }
 
 /**
@@ -212,7 +266,8 @@ export function createScheduleJobTool() {
               accountId: ctx.agentAccountId,
               config: ctx.config,
             });
-            recordPendingScheduleConfirmation({
+            await recordPendingScheduleConfirmation({
+              config: ctx.config,
               sessionKey: ctx.sessionKey,
               agentId: ctx.agentId,
               job,
